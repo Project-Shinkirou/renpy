@@ -1,21 +1,10 @@
 use anyhow::{Context, Result, bail};
 use shinki_emu_build::{
-    BuildAsset, CoreBuildManifest, configure_cmake, generate_import_library,
+    BuildAsset, CoreBuildManifest, android_ndk, configure_cmake, generate_import_library, inputs,
     link_android_static_core, link_apple_static_core, write_core_build_manifest,
 };
 use std::{env, path::PathBuf};
 
-fn input(name: &str) -> Result<PathBuf> {
-    println!("cargo:rerun-if-env-changed={name}");
-    let path = PathBuf::from(
-        env::var_os(name)
-            .with_context(|| format!("{name} is required; run cargo xtask deps --core renpy"))?,
-    );
-    if !path.exists() {
-        bail!("missing {name} input: {}", path.display());
-    }
-    Ok(std::path::absolute(path)?)
-}
 fn asset(source: PathBuf, dest: &str) -> BuildAsset {
     BuildAsset {
         source,
@@ -25,11 +14,13 @@ fn asset(source: PathBuf, dest: &str) -> BuildAsset {
 fn run() -> Result<()> {
     let target = env::var("TARGET")?;
     let static_build = env::var_os("CARGO_FEATURE_STATIC").is_some();
+    let source = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("CARGO_MANIFEST_DIR")?);
+    let native_inputs = inputs::renpy(&source, &target, static_build)?;
     let static_root = if static_build {
         if !(target.contains("apple-ios") || target.ends_with("-linux-android")) {
             bail!("Ren'Py static embedding requires an iOS or Android target");
         }
-        let root = input("RENPY_STATIC_ROOT")?;
+        let root = native_inputs.static_root.context("static Ren'Py runtime")?;
         for relative in [
             "include/python3.12/Python.h",
             "include/python3.12/pyconfig.h",
@@ -52,11 +43,10 @@ fn run() -> Result<()> {
         }
         None
     };
-    let source = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("CARGO_MANIFEST_DIR")?);
-    let sdk = input("RENPY_SDK_ROOT")?;
-    let python = input("RENPY_PYTHON_DEV")?;
-    let sdl = input("RENPY_SDL_INCLUDE")?;
-    let cython_license = input("RENPY_CYTHON_LICENSE")?;
+    let sdk = native_inputs.sdk;
+    let python = native_inputs.python;
+    let sdl = native_inputs.sdl_include;
+    let cython_license = native_inputs.cython_license;
     println!(
         "cargo:rerun-if-changed={}",
         source.join("core.cpp").display()
@@ -126,7 +116,7 @@ fn run() -> Result<()> {
         ));
     }
     if target.ends_with("-linux-android") {
-        let ndk = input("ANDROID_NDK_HOME")?;
+        let ndk = android_ndk()?;
         let toolchain = ndk.join("build/cmake/android.toolchain.cmake");
         if !toolchain.is_file() {
             bail!("Android NDK CMake toolchain is missing: {}", toolchain.display());
@@ -187,18 +177,10 @@ fn run() -> Result<()> {
             imports.to_string_lossy().into_owned(),
         ));
     }
-    if !static_build && let Some(ffmpeg) = env::var_os("SHINKI_EMU_FFMPEG_INSTALLED") {
-        definitions.push((
-            "RENPY_FFMPEG_ROOT".into(),
-            PathBuf::from(ffmpeg).to_string_lossy().into_owned(),
-        ));
-    }
-    if let Some(interpreter) = env::var_os("Python3_EXECUTABLE") {
-        definitions.push((
-            "Python3_EXECUTABLE".into(),
-            interpreter.to_string_lossy().into_owned(),
-        ));
-    }
+    definitions.push((
+        "Python3_EXECUTABLE".into(),
+        native_inputs.interpreter.to_string_lossy().into_owned(),
+    ));
     let native_build = configure_cmake(&source, &definitions, &["install"])?;
     let install = native_build.join("install");
     let library = if let Some(root) = &static_root {
