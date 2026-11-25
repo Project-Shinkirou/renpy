@@ -30,7 +30,9 @@ else()
     set(RENPY_NATIVE "${RENPY_SDK_ROOT}/lib/py3-linux-x86_64")
     set(RENPY_SUFFIX ".so")
 endif()
-if(RENPY_STATIC)
+set(RENPY_BUILTIN_RUNTIME OFF)
+if(RENPY_STATIC OR ANDROID)
+    set(RENPY_BUILTIN_RUNTIME ON)
     set(RENPY_PYTHON_INCLUDE "${RENPY_STATIC_ROOT}/include/python3.12")
     set(RENPY_SDL_INCLUDE "${RENPY_STATIC_ROOT}/include/SDL2")
 endif()
@@ -49,19 +51,19 @@ endif()
 file(GLOB_RECURSE cython_dependencies CONFIGURE_DEPENDS "${RENPY_SOURCE}/renpy/*.pxd" "${RENPY_SOURCE}/src/*.pxd")
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/display.c"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/generate_display.py"
-        "${RENPY_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/display.c" "${RENPY_STATIC}"
+        "${RENPY_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/display.c" "${RENPY_BUILTIN_RUNTIME}"
     DEPENDS "${RENPY_SOURCE}/renpy/pygame/display.pyx" "${CMAKE_CURRENT_LIST_DIR}/generate_display.py" ${cython_dependencies} VERBATIM)
-if(RENPY_STATIC)
+if(RENPY_BUILTIN_RUNTIME)
     add_library(shinki_renpy_display OBJECT "${CMAKE_CURRENT_BINARY_DIR}/display.c")
 else()
     add_library(shinki_renpy_display MODULE "${CMAKE_CURRENT_BINARY_DIR}/display.c")
 endif()
 target_include_directories(shinki_renpy_display PRIVATE ${RENPY_PYTHON_INCLUDE} "${CMAKE_CURRENT_BINARY_DIR}/headers" "${RENPY_SOURCE}/src" "${RENPY_SOURCE}/src/pygame/include")
-if(RENPY_STATIC AND EXISTS "${RENPY_STATIC_ROOT}/include/shinki-renpy-symbols.h")
+if(RENPY_BUILTIN_RUNTIME AND EXISTS "${RENPY_STATIC_ROOT}/include/shinki-renpy-symbols.h")
     target_compile_options(shinki_renpy_display PRIVATE
         "-include" "${RENPY_STATIC_ROOT}/include/shinki-renpy-symbols.h")
 endif()
-if(RENPY_STATIC)
+if(RENPY_BUILTIN_RUNTIME)
     target_compile_definitions(shinki_renpy_display PRIVATE RENPY_STATIC=1)
 elseif(WIN32)
     target_link_libraries(shinki_renpy_display PRIVATE "${RENPY_IMPORT_LIBRARY_DIR}/libpython3.12.lib" "${RENPY_IMPORT_LIBRARY_DIR}/librenpython.lib")
@@ -79,17 +81,40 @@ set_target_properties(shinki_renpy_display PROPERTIES PREFIX "" OUTPUT_NAME disp
 if(RENPY_STATIC)
     add_library(shinki_emu_renpy STATIC core.cpp $<TARGET_OBJECTS:shinki_renpy_display>)
     target_compile_definitions(shinki_emu_renpy PRIVATE RENPY_STATIC=1)
+elseif(ANDROID)
+    add_library(shinki_emu_renpy SHARED core.cpp $<TARGET_OBJECTS:shinki_renpy_display>)
 else()
     add_library(shinki_emu_renpy SHARED core.cpp)
 endif()
 target_compile_features(shinki_emu_renpy PRIVATE cxx_std_17)
 target_include_directories(shinki_emu_renpy PRIVATE ${RENPY_PYTHON_INCLUDE} "${CMAKE_CURRENT_BINARY_DIR}/headers" "${CMAKE_CURRENT_BINARY_DIR}/headers/SDL2" "${CMAKE_CURRENT_LIST_DIR}/vendor/shinki-emu-abi/include")
-if(RENPY_STATIC AND EXISTS "${RENPY_STATIC_ROOT}/include/shinki-renpy-symbols.h")
+if(RENPY_BUILTIN_RUNTIME)
+    target_compile_definitions(shinki_emu_renpy PRIVATE RENPY_BUILTIN_RUNTIME=1)
+endif()
+if(RENPY_BUILTIN_RUNTIME AND EXISTS "${RENPY_STATIC_ROOT}/include/shinki-renpy-symbols.h")
     target_compile_options(shinki_emu_renpy PRIVATE
         "-include" "${RENPY_STATIC_ROOT}/include/shinki-renpy-symbols.h")
 endif()
 if(RENPY_STATIC)
     # Cargo emits the complete target archive closure after the adapter archive.
+elseif(ANDROID)
+    file(GLOB renpy_archives CONFIGURE_DEPENDS "${RENPY_STATIC_ROOT}/lib/*.a")
+    find_package(PkgConfig REQUIRED)
+    # Read the selected ABI's system-library closure, not host pkg-config metadata.
+    set(ENV{PKG_CONFIG_PATH} "")
+    set(ENV{PKG_CONFIG_LIBDIR} "${RENPY_STATIC_ROOT}/lib/pkgconfig")
+    unset(ENV{PKG_CONFIG_SYSROOT_DIR})
+    pkg_check_modules(renpy_android REQUIRED IMPORTED_TARGET
+        NO_CMAKE_PATH NO_CMAKE_ENVIRONMENT_PATH shinki-renpy-runtime)
+    target_link_libraries(shinki_emu_renpy PRIVATE
+        "-Wl,--start-group" ${renpy_archives} "-Wl,--end-group" PkgConfig::renpy_android)
+    set(exports "${CMAKE_CURRENT_LIST_DIR}/android/exports.map")
+    target_link_options(shinki_emu_renpy PRIVATE
+        "LINKER:--no-undefined" "LINKER:--version-script=${exports}"
+        "LINKER:-z,max-page-size=16384"
+        # The Android CMake platform disables automatic rpath flags.
+        "LINKER:--enable-new-dtags" "LINKER:-rpath,$ORIGIN")
+    set_target_properties(shinki_emu_renpy PROPERTIES LINK_DEPENDS "${exports}")
 elseif(WIN32)
     target_link_libraries(shinki_emu_renpy PRIVATE "${RENPY_IMPORT_LIBRARY_DIR}/libpython3.12.lib" "${RENPY_IMPORT_LIBRARY_DIR}/librenpython.lib")
     target_link_options(shinki_emu_renpy PRIVATE /NODEFAULTLIB:python312.lib)
@@ -102,7 +127,7 @@ else()
     target_link_libraries(shinki_emu_renpy PRIVATE renpython dl)
     set_target_properties(shinki_emu_renpy PROPERTIES INSTALL_RPATH "$ORIGIN/Resources")
 endif()
-if(RENPY_FFMPEG_ROOT AND NOT RENPY_STATIC)
+if(RENPY_FFMPEG_ROOT AND NOT RENPY_BUILTIN_RUNTIME)
     target_link_directories(shinki_emu_renpy PRIVATE "${RENPY_FFMPEG_ROOT}/lib")
     target_link_libraries(shinki_emu_renpy PRIVATE avcodec avformat avutil swresample swscale)
 endif()
@@ -112,15 +137,15 @@ if(NOT RENPY_STATIC)
 endif()
 add_dependencies(shinki_emu_renpy shinki_renpy_display)
 install(TARGETS shinki_emu_renpy RUNTIME DESTINATION . LIBRARY DESTINATION . ARCHIVE DESTINATION lib)
-if(RENPY_STATIC)
-    # The display override is a builtin module in the adapter archive.
+if(RENPY_BUILTIN_RUNTIME)
+    # The display override is a builtin module in the adapter.
 elseif(WIN32)
     install(TARGETS shinki_renpy_display LIBRARY DESTINATION Resources/overrides RUNTIME DESTINATION Resources/overrides)
 else()
     install(TARGETS shinki_renpy_display LIBRARY DESTINATION Resources)
 endif()
-if(RENPY_STATIC)
-    # Native runtime code is linked into Manager, never loaded from resources.
+if(RENPY_BUILTIN_RUNTIME)
+    # Native runtime code is linked into the adapter, never loaded from resources.
 elseif(WIN32)
     foreach(dll libpython3.12.dll librenpython.dll libwinpthread-1.dll libEGL.dll libGLESv2.dll)
         install(FILES "${RENPY_NATIVE}/${dll}" DESTINATION .)
@@ -143,7 +168,17 @@ else()
         install(FILES "${RENPY_NATIVE}/${lib}" DESTINATION Resources)
     endforeach()
 endif()
-if(RENPY_STATIC)
+if(ANDROID AND NOT RENPY_STATIC)
+    # Preserve runtime and compatibility modules without Python test payloads.
+    install(DIRECTORY "${RENPY_STATIC_ROOT}/Resources/" DESTINATION Resources
+        PATTERN "lib/python3.12/test" EXCLUDE
+        PATTERN "site-packages/future/backports/test/*.pem" EXCLUDE
+        PATTERN "site-packages/future/tests" EXCLUDE
+        PATTERN "site-packages/pkg_resources/tests" EXCLUDE
+        PATTERN "site-packages/setuptools/tests" EXCLUDE
+        PATTERN "site-packages/setuptools/_distutils/tests" EXCLUDE
+        PATTERN "site-packages/setuptools/_vendor/importlib_resources/tests" EXCLUDE)
+elseif(RENPY_BUILTIN_RUNTIME)
     install(DIRECTORY "${RENPY_STATIC_ROOT}/Resources/" DESTINATION Resources)
 else()
     install(DIRECTORY "${RENPY_SDK_ROOT}/lib/python3.12" DESTINATION Resources/lib PATTERN "__pycache__" EXCLUDE)

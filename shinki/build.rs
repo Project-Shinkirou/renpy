@@ -14,13 +14,20 @@ fn asset(source: PathBuf, dest: &str) -> BuildAsset {
 fn run() -> Result<()> {
     let target = env::var("TARGET")?;
     let static_build = env::var_os("CARGO_FEATURE_STATIC").is_some();
+    let android = target.ends_with("-linux-android");
+    let ios = target.contains("apple-ios");
+    if static_build && !(ios || android) {
+        bail!("Ren'Py static embedding requires an iOS or Android target");
+    }
+    if ios && !static_build {
+        bail!("Ren'Py iOS targets require the static adapter feature");
+    }
+    let builtin_runtime = static_build || android;
     let source = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("CARGO_MANIFEST_DIR")?);
-    let native_inputs = inputs::renpy(&source, &target, static_build)?;
-    let static_root = if static_build {
-        if !(target.contains("apple-ios") || target.ends_with("-linux-android")) {
-            bail!("Ren'Py static embedding requires an iOS or Android target");
-        }
-        let root = native_inputs.static_root.context("static Ren'Py runtime")?;
+    let native_inputs = inputs::renpy(&source, &target, builtin_runtime)?;
+    let runtime_root = native_inputs.static_root;
+    if builtin_runtime {
+        let root = runtime_root.as_ref().context("target Ren'Py runtime archives")?;
         for relative in [
             "include/python3.12/Python.h",
             "include/python3.12/pyconfig.h",
@@ -36,13 +43,7 @@ fn run() -> Result<()> {
                 );
             }
         }
-        Some(root)
-    } else {
-        if target.contains("apple-ios") || target.ends_with("-linux-android") {
-            bail!("Ren'Py mobile targets require the static adapter feature");
-        }
-        None
-    };
+    }
     let sdk = native_inputs.sdk;
     let python = native_inputs.python;
     let sdl = native_inputs.sdl_include;
@@ -89,7 +90,7 @@ fn run() -> Result<()> {
         native_dir.join("librenpython.so")
     };
     for path in [&python_lib, &renpython_lib] {
-        if !static_build && !path.exists() {
+        if !builtin_runtime && !path.exists() {
             bail!("missing Ren'Py runtime library: {}", path.display());
         }
     }
@@ -108,14 +109,22 @@ fn run() -> Result<()> {
             cython_license.to_string_lossy().into_owned(),
         ),
     ];
-    if let Some(root) = &static_root {
+    if static_build {
         definitions.push(("RENPY_STATIC".into(), "ON".into()));
+    }
+    if let Some(root) = &runtime_root {
         definitions.push((
             "RENPY_STATIC_ROOT".into(),
             root.to_string_lossy().into_owned(),
         ));
     }
-    if target.ends_with("-linux-android") {
+    if android {
+        if !static_build {
+            println!(
+                "cargo:rerun-if-changed={}",
+                source.join("android/exports.map").display()
+            );
+        }
         let ndk = android_ndk()?;
         let toolchain = ndk.join("build/cmake/android.toolchain.cmake");
         if !toolchain.is_file() {
@@ -183,8 +192,9 @@ fn run() -> Result<()> {
     ));
     let native_build = configure_cmake(&source, &definitions, &["install"])?;
     let install = native_build.join("install");
-    let library = if let Some(root) = &static_root {
-        if target.contains("apple") {
+    let library = if static_build {
+        let root = runtime_root.as_ref().context("target Ren'Py runtime archives")?;
+        if ios {
             link_apple_static_core("renpy", &native_build, std::slice::from_ref(root))?
         } else {
             link_android_static_core(&native_build, std::slice::from_ref(root))?;
@@ -215,7 +225,7 @@ fn run() -> Result<()> {
         ),
         asset(sdk.join("LICENSE.txt"), "licenses/renpy/LICENSE-RenPy.txt"),
         asset(
-            if let Some(root) = &static_root {
+            if let Some(root) = &runtime_root {
                 root.join("LICENSE-CPython.txt")
             } else {
                 python.join(if target.contains("windows") {
@@ -232,15 +242,19 @@ fn run() -> Result<()> {
         ),
         asset(cython_license, "licenses/renpy/LICENSE-Cython.txt"),
     ];
-    if let Some(root) = &static_root && target.ends_with("-linux-android") {
+    if android && let Some(root) = &runtime_root {
         manifest.licenses.push(asset(
             root.join("LICENSE-Cubism-Headers.md"),
             "licenses/renpy/LICENSE-Cubism-Headers.md",
         ));
+        if !static_build {
+            manifest.licenses.push(asset(
+                source.join("../licenses/renpy/README.txt"),
+                "licenses/renpy/README.txt",
+            ));
+        }
     }
-    if target.contains("apple-ios")
-        && let Some(root) = &static_root
-    {
+    if ios && let Some(root) = &runtime_root {
         manifest.licenses.push(asset(
             root.join("LICENSE-MetalANGLE.txt"),
             "licenses/renpy/LICENSE-MetalANGLE.txt",

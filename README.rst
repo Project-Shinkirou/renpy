@@ -12,10 +12,9 @@ adapter with Rust 1.99.1 and edition 2024. The upstream baseline is release
 ``8.5.3.26051504`` (``39895c1e017f0b36ffea2447d97eccd69d76ee1c``).
 ``shinki/sdk.json`` pins the matching official SDK archive and native runtime
 hashes; ShinkiEMU's ``build/dependencies.toml`` must use the same pins.
-Prepare and build from ShinkiEMU with ``cargo xtask deps --core renpy
---target <triple>`` and ``cargo xtask build --core renpy --target <triple>
---release``. Linux uses ``x86_64-unknown-linux-gnu`` and Windows uses
-``x86_64-pc-windows-msvc``.
+Build from the locked ShinkiEMU workspace with
+``cargo build --locked --release -p shinki-emu-core-renpy``. Linux uses
+``x86_64-unknown-linux-gnu`` and Windows uses ``x86_64-pc-windows-msvc``.
 
 The Linux adapter and display extension link the SDK's ``librenpython.so``;
 the SDK combines CPython, SDL and native Ren'Py modules in that library.
@@ -31,7 +30,7 @@ both runtime slices and uses ``@loader_path/Resources`` for the core and
 ``@loader_path`` for the display extension.
 Universal desktop builds use SDL's architecture-aware ``SDL_config_macosx.h``
 rather than the host interpreter's configured SDL feature probes. Mobile
-static builds retain their target-generated SDL configuration.
+builds retain their target-generated SDL configuration.
 
 The ``static`` adapter feature builds a real archive and builtin display
 override, exporting ``shinki_emu_renpy_query`` instead of the shared plugin
@@ -57,8 +56,9 @@ header SDK in ``tars``. ``shinki/sdk.json`` records their URLs and SHA256
 checksums. The script verifies both source revisions and both SDK archive
 checksums and limits native jobs to three::
 
-    python shinki/android_runtime.py --build-root /path/to/renpy-build \
-        --target aarch64-linux-android --output /path/to/runtime-arm64
+    python3 shinki/android_runtime.py --build-root /path/to/renpy-build \
+        --host-python /path/to/python3.12 --target aarch64-linux-android \
+        --output /path/to/runtime-arm64
 
 Run again with ``x86_64-linux-android`` and a different output directory.
 Each output supplies ``RENPY_STATIC_ROOT``, the target standard library,
@@ -69,15 +69,15 @@ upstream loads a game-supplied library at runtime. Its proprietary license
 remains separate from Ren'Py's license.
 
 This private SDL2 build uses an EGL pbuffer on Android's default display,
-not an SDLActivity window. Audio retains native OpenSL ES output and uses
-SDL's pthread priority path without calling an absent SDLActivity Java API.
+not an SDLActivity window. SDL2 selects native AAudio or OpenSL ES playback
+and uses pthread priority without calling the SDLActivity audio-thread API.
 The adapter selects GLES2 on Android. Native C and C++ symbols are renamed
 throughout the runtime archives, with a matching C header for adapter/display
 compilation, separating SDL2, its codecs and HarfBuzz from other cores.
 The staged Python packages come from the exact source/wheel inventory in
 ``licenses/renpy/python-sources.json``; host-native acceleration modules are
 not copied into Android resources.
-The desktop SDK and RAPT shared libraries are not Android static inputs.
+Desktop SDK native binaries and RAPT shared libraries are not Android inputs.
 Target-specific CPython sysconfig data lives under
 ``Resources/lib/<target>/python3.12`` and precedes the common standard
 library on the interpreter path. Development ``config-*`` archives are not
@@ -87,6 +87,34 @@ It excludes RAPT's standalone Java/APK packaging rows because Manager owns
 NativeActivity and packaging; no native compile task is replaced or skipped.
 Inventoried Python downloads stay under the recipe's ignored ``tmp/`` build
 directory, so preparing the second ABI keeps the pinned source checkout clean.
+
+For the downloadable core, build without the ``static`` feature. Cargo
+prepares the target archives and links them with the builtin display
+override into ``shinki_emu_renpy.so``. Its only export is the ABI v3
+``shinki_emu_query`` entrypoint. It finds ``Resources`` and its shared C++
+runtime beside the loaded library, with no APK resource path or
+SDLActivity/JNI setup. Resources contain the engine and target Python
+runtime, not games, smoke fixtures, Python regression assets or
+proprietary plugins.
+
+From the ShinkiEMU workspace on a provisioned Linux x86_64 host, build and
+package each ABI separately. Use the product's pinned NDK and API 28::
+
+    abi=arm64-v8a target=aarch64-linux-android
+    # Repeat with abi=x86_64 target=x86_64-linux-android.
+    cargo ndk -t "$abi" -P 28 build --locked --release -p shinki-emu-core-renpy
+    cargo xtask package --target "$target" --core renpy --out ".work/renpy/$target"
+
+On other build hosts, supply a complete runtime tree for the matching ABI
+via ``RENPY_STATIC_ROOT``. Its target headers, archives, pkg-config
+metadata, ``Resources/``, and notices come from the Linux recipe above.
+
+For LGPL relinking, use the exact product and adapter commits from the
+package's locked source references. Rebuild the corresponding target
+archives with the modified component and pinned recipe, then set
+``RENPY_STATIC_ROOT`` to that ABI's rebuilt runtime tree for the adapter
+build. Repackage the replacement shared library and its sidecars. The
+static Manager build instead requires relinking Manager.
 
 iOS runtime sources
 -------------------

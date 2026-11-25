@@ -38,7 +38,7 @@
 #include <vector>
 
 extern "C" void init_librenpy(void);
-#ifdef RENPY_STATIC
+#ifdef RENPY_BUILTIN_RUNTIME
 extern "C" PyObject *PyInit_renpy_pygame_display(void);
 #endif
 
@@ -827,7 +827,7 @@ struct PythonConfig {
 };
 void initialize_python(bool &owns_python) {
   const fs::path runtime = runtime_directory(), root = runtime.parent_path();
-#ifndef RENPY_STATIC
+#ifndef RENPY_BUILTIN_RUNTIME
 #ifdef _WIN32
   const fs::path display_module = runtime / "overrides" / "display.pyd";
 #else
@@ -840,9 +840,8 @@ void initialize_python(bool &owns_python) {
     throw Failure(ShinkiEmuCORE_ERROR, "RENPY_RUNTIME_MISSING", "Packaged Ren'Py runtime or bridge is missing");
   if (Py_IsInitialized()) throw Failure(ShinkiEmuINVALID_STATE, "RENPY_FOREIGN_INTERPRETER", "SDK CPython was initialized outside the Ren'Py owner service");
   if (PyImport_AppendInittab("_shinki", &PyInit__shinki) < 0) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_BUILTIN_REGISTRATION", "Cannot register the native _shinki bridge");
-#ifdef RENPY_STATIC
-  // Reference the override from the owner object so static archive extraction
-  // supplies its init symbol before librenpy's original display object.
+#ifdef RENPY_BUILTIN_RUNTIME
+  // This reference selects the override before librenpy's original display object.
   if (PyImport_AppendInittab("renpy.pygame.display", &PyInit_renpy_pygame_display) < 0)
     throw Failure(ShinkiEmuCORE_ERROR, "RENPY_BUILTIN_REGISTRATION", "Cannot register the embedded display override");
 #endif
