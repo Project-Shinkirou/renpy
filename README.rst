@@ -7,14 +7,20 @@ https://www.renpy.org
 ShinkiEMU adapter
 ================
 
-``shinki/Cargo.toml`` builds the Windows x64 and Linux x64 official-SDK
-adapter with Rust 1.99.1 and edition 2024. The upstream baseline is release
-``8.5.3.26051504`` (``39895c1e017f0b36ffea2447d97eccd69d76ee1c``).
-``shinki/sdk.json`` pins the matching official SDK archive and native runtime
-hashes; ShinkiEMU's ``build/dependencies.toml`` must use the same pins.
-Build from the locked ShinkiEMU workspace with
-``cargo build --locked --release -p shinki-emu-core-renpy``. Linux uses
-``x86_64-unknown-linux-gnu`` and Windows uses ``x86_64-pc-windows-msvc``.
+``shinki/Cargo.toml`` builds the official-SDK adapter with Rust 1.99.1 and
+edition 2024. The upstream baseline is release ``8.5.3.26051504``
+(``39895c1e017f0b36ffea2447d97eccd69d76ee1c``). The matching SDK archive and
+native runtime hashes in ``shinki/sdk.json`` match the pinned CoreKit build
+inputs. The fork owns ``shinki/Cargo.lock``.
+
+The ``ShinkiEMU native core`` workflow builds the Windows, Linux, macOS and
+Android targets and runs the save-migration fixture without opening any game.
+With the corresponding host tools, run
+``python -B .shinki/core-ci.py --target <triple> --mode standalone --out <external-dir>``.
+The workflow stages packages only on manual dispatch with reviewed,
+Git-tracked attribution. It allocates no release sequence and does not upload
+public binaries. Follow `the source and relinking instructions
+<licenses/renpy/RELINKING.md>`_ before any distribution.
 
 The Linux adapter and display extension link the SDK's ``librenpython.so``;
 the SDK combines CPython, SDL and native Ren'Py modules in that library.

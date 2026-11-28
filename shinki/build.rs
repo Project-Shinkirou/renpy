@@ -241,18 +241,25 @@ fn run() -> Result<()> {
             "licenses/renpy/COPYING-Cython.txt",
         ),
         asset(cython_license, "licenses/renpy/LICENSE-Cython.txt"),
+        asset(source.join("../licenses/renpy/README.txt"), "licenses/renpy/README.txt"),
+        asset(source.join("../licenses/renpy/RELINKING.md"), "licenses/renpy/RELINKING.md"),
+        asset(source.join("../licenses/renpy/python"), "licenses/renpy/python"),
+        asset(source.join("../licenses/renpy/python-sources.json"), "licenses/renpy/python-sources.json"),
+        asset(source.join("../licenses/renpy/native-sources.json"), "licenses/renpy/native-sources.json"),
     ];
     if android && let Some(root) = &runtime_root {
         manifest.licenses.push(asset(
             root.join("LICENSE-Cubism-Headers.md"),
             "licenses/renpy/LICENSE-Cubism-Headers.md",
         ));
-        if !static_build {
-            manifest.licenses.push(asset(
-                source.join("../licenses/renpy/README.txt"),
-                "licenses/renpy/README.txt",
-            ));
-        }
+    }
+    if !builtin_runtime {
+        let sdl_license = if target.contains("windows") { "COPYING.txt" } else { "LICENSE.txt" };
+        manifest.licenses.push(asset(sdl.join("..").join(sdl_license), "licenses/renpy/LICENSE-SDL2.txt"));
+        manifest.licenses.push(asset(
+            source.join("../licenses/renpy/LICENSE-CPython-target.txt"),
+            "licenses/renpy/LICENSE-CPython-target.txt",
+        ));
     }
     if ios && let Some(root) = &runtime_root {
         manifest.licenses.push(asset(

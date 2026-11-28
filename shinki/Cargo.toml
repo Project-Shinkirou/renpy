@@ -2,7 +2,7 @@
 name = "shinki-emu-renpy"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.99"
 license = "MIT"
 publish = false
 build = "build.rs"
@@ -15,13 +15,11 @@ static = []
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU", rev = "9cd899babbb54cbc84c3e9fbddfe192c2f9200c8" }
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "58d00070ebe02030de1cde9e3d91abd696201067" }
 
 [build-dependencies]
 anyhow = "1"
-serde_json = "1"
-sha2 = "0.10"
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU", rev = "3efbe55d18f4b4b4256216db15e47c0d50b731f9" }
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "58d00070ebe02030de1cde9e3d91abd696201067" }
 
 [workspace]
 
