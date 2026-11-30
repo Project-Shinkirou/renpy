@@ -118,6 +118,12 @@ def prepare(target, mode, out):
     if ci and host == "Linux":
         run(["sudo", "apt-get", "update"])
         run(["sudo", "apt-get", "install", "-y", "--no-install-recommends", *(ANDROID_PACKAGES if android else LINUX_PACKAGES).split()])
+        if android:
+            # renpy-build imports the Jinja2 installed for Ubuntu's Python.
+            tools = out / "host-tools"
+            tools.mkdir()
+            (tools / "python3").symlink_to("/usr/bin/python3")
+            env["PATH"] = str(tools) + os.pathsep + env["PATH"]
     if ci and host == "Darwin":
         run(["brew", "install", *APPLE_PACKAGES.split()])
     # rustup itself must be able to run before the selected toolchain exists.
