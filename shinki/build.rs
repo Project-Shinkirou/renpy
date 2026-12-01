@@ -217,10 +217,12 @@ fn run() -> Result<()> {
     )?;
     manifest.native_library = Some(library);
     manifest.resources = vec![asset(install.join("Resources"), "Resources")];
+    let repo = source.parent().context("Ren'Py repository directory")?;
+    let notices = repo.join("licenses/renpy");
     manifest.licenses = vec![
         asset(source.join("LICENSE"), "licenses/renpy/LICENSE-SHINKI.txt"),
         asset(
-            source.join("../README.rst"),
+            repo.join("README.rst"),
             "licenses/renpy/MODIFICATIONS.rst",
         ),
         asset(sdk.join("LICENSE.txt"), "licenses/renpy/LICENSE-RenPy.txt"),
@@ -241,11 +243,11 @@ fn run() -> Result<()> {
             "licenses/renpy/COPYING-Cython.txt",
         ),
         asset(cython_license, "licenses/renpy/LICENSE-Cython.txt"),
-        asset(source.join("../licenses/renpy/README.txt"), "licenses/renpy/README.txt"),
-        asset(source.join("../licenses/renpy/RELINKING.md"), "licenses/renpy/RELINKING.md"),
-        asset(source.join("../licenses/renpy/python"), "licenses/renpy/python"),
-        asset(source.join("../licenses/renpy/python-sources.json"), "licenses/renpy/python-sources.json"),
-        asset(source.join("../licenses/renpy/native-sources.json"), "licenses/renpy/native-sources.json"),
+        asset(notices.join("README.txt"), "licenses/renpy/README.txt"),
+        asset(notices.join("RELINKING.md"), "licenses/renpy/RELINKING.md"),
+        asset(notices.join("python"), "licenses/renpy/python"),
+        asset(notices.join("python-sources.json"), "licenses/renpy/python-sources.json"),
+        asset(notices.join("native-sources.json"), "licenses/renpy/native-sources.json"),
     ];
     if android && let Some(root) = &runtime_root {
         manifest.licenses.push(asset(
@@ -255,9 +257,9 @@ fn run() -> Result<()> {
     }
     if !builtin_runtime {
         let sdl_license = if target.contains("windows") { "COPYING.txt" } else { "LICENSE.txt" };
-        manifest.licenses.push(asset(sdl.join("..").join(sdl_license), "licenses/renpy/LICENSE-SDL2.txt"));
+        manifest.licenses.push(asset(sdl.with_file_name(sdl_license), "licenses/renpy/LICENSE-SDL2.txt"));
         manifest.licenses.push(asset(
-            source.join("../licenses/renpy/LICENSE-CPython-target.txt"),
+            notices.join("LICENSE-CPython-target.txt"),
             "licenses/renpy/LICENSE-CPython-target.txt",
         ));
     }
@@ -268,6 +270,10 @@ fn run() -> Result<()> {
         ));
     }
     if target.ends_with("windows-msvc") {
+        manifest.licenses.push(asset(
+            notices.join("LICENSE-ANGLE.txt"),
+            "licenses/renpy/LICENSE-ANGLE.txt",
+        ));
         manifest.licenses.push(asset(
             native_dir.join("libwinpthread-1.txt"),
             "licenses/renpy/libwinpthread-1.txt",
