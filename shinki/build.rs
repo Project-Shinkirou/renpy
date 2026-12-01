@@ -145,9 +145,8 @@ fn run() -> Result<()> {
     }
     if target.contains("apple") {
         let ios = target.contains("apple-ios");
-        let architecture = if !ios {
-            "x86_64;arm64"
-        } else if target.starts_with("aarch64-") {
+        // Each standalone core ZIP is for one target, even with a universal SDK.
+        let architecture = if target.starts_with("aarch64-") {
             "arm64"
         } else {
             "x86_64"
