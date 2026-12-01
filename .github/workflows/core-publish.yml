@@ -50,7 +50,7 @@ jobs:
     uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@c1fa33b650c684a1d98752bf34e02a90864377c4
     with:
       corekit-rev: c1fa33b650c684a1d98752bf34e02a90864377c4
-      runner: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'windows-2022' || matrix.target == 'aarch64-apple-darwin' && 'macos-26' || matrix.target == 'x86_64-apple-darwin' && 'macos-15-intel' || 'ubuntu-24.04' }}
+      runner: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'windows-2022' || contains(matrix.target, '-apple-darwin') && 'macos-15-intel' || 'ubuntu-24.04' }}
       target: ${{ matrix.target }}
       mode: standalone
       plugin-id: renpy

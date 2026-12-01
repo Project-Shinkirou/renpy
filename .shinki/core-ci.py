@@ -107,8 +107,10 @@ def prepare(target, mode, out):
         raise RuntimeError("the standalone Android recipe uses a Linux x86_64 host")
     if not android and not TARGETS[target] == host:
         raise RuntimeError(f"{target} requires a {TARGETS[target]} host")
-    if not android and mode == "standalone":
-        architecture = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
+    machine = platform.machine()
+    cross_macos = host == "Darwin" and machine == "x86_64" and target == "aarch64-apple-darwin"
+    if not android and mode == "standalone" and not cross_macos:
+        architecture = {"AMD64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
         if not target.startswith(architecture + "-"):
             raise RuntimeError(f"{target} requires a native {target.split('-')[0]} runner")
     if host == "Windows":
@@ -129,7 +131,7 @@ def prepare(target, mode, out):
     # rustup itself must be able to run before the selected toolchain exists.
     run(["rustup", "toolchain", "install", RUST, "--profile", "minimal", "--no-self-update"])
     run(["rustup", "target", "add", "--toolchain", RUST, target], env=env)
-    return env, setup_android(target, env, ci) if android else None
+    return env, setup_android(target, env, ci) if android else None, cross_macos
 
 
 def cargo_report(path, target, mode):
@@ -178,6 +180,16 @@ def test_android(compiler, target, library):
         raise RuntimeError(f"missing Android ABI query export: {library}")
 
 
+def check_cross_macos(library, env):
+    architecture = subprocess.check_output(["xcrun", "lipo", "-archs", library], env=env, text=True)
+    if architecture.split() != ["arm64"]:
+        raise RuntimeError(f"expected a thin arm64 Mach-O image: {library}")
+    exports = subprocess.check_output(["xcrun", "nm", "-gUj", library], env=env, text=True)
+    if "_shinki_emu_query" not in exports.splitlines():
+        raise RuntimeError(f"missing macOS ARM64 ABI query export: {library}")
+    print("Intel host cross-build: checked ARM64 Mach-O and ABI export; no ARM64 code executed")
+
+
 def desktop_test(library, runtime, env):
     directories = [library.parent, *sorted(runtime)]
     key = {"Windows": "PATH", "Linux": "LD_LIBRARY_PATH", "Darwin": "DYLD_LIBRARY_PATH"}[platform.system()]
@@ -218,7 +230,7 @@ def main():
         parser.error(f"{target} requires --mode {expected_mode}")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    env, compiler = prepare(target, args.mode, out)
+    env, compiler, cross_macos = prepare(target, args.mode, out)
     command = ["cargo", "build", "--locked", "--release", "--lib", "--target", target,
                "--manifest-path", "shinki/Cargo.toml", "-p", f"shinki-emu-{PLUGIN}"]
     command.append("--message-format=json")
@@ -234,6 +246,8 @@ def main():
     library, runtime = cargo_report(temporary, target, args.mode)
     if compiler:
         test_android(compiler, target, library)
+    elif cross_macos:
+        check_cross_macos(library, env)
     else:
         desktop_test(library, runtime, env)
     temporary.rename(out / "cargo.jsonl")
