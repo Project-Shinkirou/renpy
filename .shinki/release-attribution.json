@@ -1,6 +1,6 @@
 {
-  "adapter_branch": "shinki-android-ports",
-  "release_sequence": 7,
+  "adapter_branch": "shinki",
+  "release_sequence": 8,
   "upstream_identity": {
     "repo": "https://github.com/renpy/renpy",
     "ref_kind": "tag",

@@ -1,0 +1,10 @@
+{
+  "display_name": "Ren’Py",
+  "android_context": "optional",
+  "implementations": [
+    {
+      "plugin_id": "renpy",
+      "family_id": "renpy"
+    }
+  ]
+}
