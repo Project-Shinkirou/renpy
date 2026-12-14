@@ -17,9 +17,6 @@ _active = False
 _closing = False
 _owner = None
 _game_root = None
-_audio_paused = False
-_surface_ready = False
-_pause_seconds = 0.0
 _patches = []
 _module_baseline = None
 _warned = set()
@@ -75,35 +72,8 @@ def _check_cancelled():
         raise renpy.game.QuitException()
 
 
-def _gate():
-    global _audio_paused, _pause_seconds
-    if not _active or _closing:
-        return
-    import renpy.audio.audio
-    _check_cancelled()
-    # Interface polls events before constructing the renderer. A suspended open
-    # must reach configure_surface before waiting for the Host to resume it.
-    if not _surface_ready:
-        if _shinki.paused():
-            renpy.audio.audio.pause_all()
-            _audio_paused = True
-        return
-    if _shinki.paused():
-        renpy.audio.audio.pause_all()
-        _audio_paused = True
-        while _shinki.paused():
-            _check_cancelled()
-            _pause_seconds = _shinki.paused_seconds()
-            _shinki.wait(10)
-    if _audio_paused:
-        renpy.audio.audio.unpause_all()
-        _audio_paused = False
-    _pause_seconds = _shinki.paused_seconds()
-    _check_cancelled()
-
-
 def _pump():
-    _gate()
+    _check_cancelled()
     if not _active or _closing:
         return
     import renpy.display
@@ -122,7 +92,7 @@ def _geometry():
 
 def publish_frame():
     """Read the final GL2 back buffer directly into the native leased pool."""
-    _gate()
+    _check_cancelled()
     from renpy.uguu import uguu as gl
     geometry = _geometry()
     target = _shinki.begin_frame(*geometry)
@@ -227,7 +197,7 @@ def restore_sdk_callables():
 
 def install_hooks():
     """Called after import_all's backup and after every official reload_all."""
-    global _event_poll, _module_baseline, _surface_ready, _sdk_callables
+    global _event_poll, _module_baseline, _sdk_callables
     if not _active or _closing:
         return
     import renpy
@@ -254,8 +224,6 @@ def install_hooks():
     renpy.exports.__main__ = renpy.__main__
     renpy.loader.loadable_cache.clear()
     pygame.display.hint("renpy.pygame_shinki_EMBEDDED", "1")
-    if renpy.display.draw is None:
-        _surface_ready = False
     if not renpy.display.im.cache.keep_preloading:
         renpy.display.im.reset_module()
 
@@ -275,23 +243,13 @@ def install_hooks():
     _replace(renpy.exports, "launch_editor", _blocked_editor)
 
     original_time = core.get_time
-    if not getattr(original_time, "_shinki_hook", False):
-        def get_time():
-            global _pause_seconds
-            if threading.get_ident() == _owner and not _closing:
-                _pause_seconds = _shinki.paused_seconds()
-            return original_time() - _pause_seconds * core.time_mult
-        _replace(core, "get_time", get_time)
-
     original_mode = core.Interface.set_mode
     if not getattr(original_mode, "_shinki_hook", False):
         def set_mode(interface):
-            global _surface_ready
             result = original_mode(interface)
             if renpy.session.get("renderer") not in ("gl2", "angle2", "gles2"):
                 raise RuntimeError("ShinkiEMU requires the SDK GL2 renderer.")
             _shinki.configure_surface(*_geometry())
-            _surface_ready = True
             return result
         _replace(core.Interface, "set_mode", set_mode)
 
@@ -381,7 +339,7 @@ def migrate_saves():
 
 
 def run_session(game_root):
-    global _active, _closing, _game_root, _owner, _audio_paused, _pause_seconds, _module_baseline, _surface_ready
+    global _active, _closing, _game_root, _owner, _module_baseline
     if _active:
         raise RuntimeError("A Ren'Py session is already active.")
     game_root = os.path.abspath(game_root)
@@ -400,9 +358,6 @@ def run_session(game_root):
     _owner = threading.get_ident()
     _active = True
     _closing = False
-    _audio_paused = False
-    _surface_ready = False
-    _pause_seconds = 0.0
     _module_baseline = None
     _warned.clear()
     os.environ["renpy.pygame_shinki_EMBEDDED"] = "1"

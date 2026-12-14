@@ -285,10 +285,8 @@ struct Session {
            wake = 0;
   std::string game_root;
   ShinkiEmuWindowState window{};
-  bool user_paused = false, effective_pause = false, configured = false,
+  bool configured = false,
        done = false, failed = false;
-  Clock::time_point pause_start{};
-  double pause_total = 0;
   ShinkiEmuError failure{};
   ShinkiEmuSurfaceInfo surface{};
   std::array<Slot *, 4> slots{};
@@ -316,17 +314,6 @@ struct Session {
     return cancel.load(std::memory_order_acquire) ||
            host.cancellation.is_cancelled(host.cancellation.context, epoch) !=
                0;
-  }
-  void update_pause() noexcept {
-    const bool value = user_paused || window.suspended;
-    if (value == effective_pause)
-      return;
-    const auto now = Clock::now();
-    if (value)
-      pause_start = now;
-    else
-      pause_total += std::chrono::duration<double>(now - pause_start).count();
-    effective_pause = value;
   }
   void signal() noexcept {
     ++wake;
@@ -410,24 +397,6 @@ PyObject *py_cancelled(PyObject *, PyObject *) {
   return python_boundary(
       [] { return PyBool_FromLong(python_session().cancelled()); });
 }
-PyObject *py_paused(PyObject *, PyObject *) {
-  return python_boundary([] {
-    auto &s = python_session();
-    std::lock_guard<std::mutex> l(s.mutex);
-    return PyBool_FromLong(s.effective_pause);
-  });
-}
-PyObject *py_paused_seconds(PyObject *, PyObject *) {
-  return python_boundary([] {
-    auto &s = python_session();
-    std::lock_guard<std::mutex> l(s.mutex);
-    return PyFloat_FromDouble(
-        s.pause_total + (s.effective_pause ? std::chrono::duration<double>(
-                                                 Clock::now() - s.pause_start)
-                                                 .count()
-                                           : 0.0));
-  });
-}
 PyObject *py_active(PyObject *, PyObject *) {
   return python_boundary([] {
     auto &s = python_session();
@@ -487,7 +456,7 @@ PyObject *py_begin_frame(PyObject *, PyObject *args) {
     auto &s = python_session();
     std::lock_guard<std::mutex> lock(s.mutex);
     configure(s, rw, rh, lw, lh);
-    if (s.cancelled() || s.effective_pause)
+    if (s.cancelled())
       Py_RETURN_NONE;
     const size_t size = static_cast<size_t>(rw) * rh * 4;
     for (auto slot : s.slots) {
@@ -752,8 +721,6 @@ PyObject *py_window(PyObject *, PyObject *args, PyObject *kwargs) {
 
 PyMethodDef shinki_methods[] = {
     {"cancelled", py_cancelled, METH_NOARGS, nullptr},
-    {"paused", py_paused, METH_NOARGS, nullptr},
-    {"paused_seconds", py_paused_seconds, METH_NOARGS, nullptr},
     {"wait", py_wait, METH_VARARGS, nullptr},
     {"active", py_active, METH_NOARGS, nullptr},
     {"focused", py_focused, METH_NOARGS, nullptr},
@@ -1104,7 +1071,6 @@ ShinkiEmuStatus open(const ShinkiEmuOpenRequest *request, ShinkiEmuOpenResult *o
     s->context = next_context.fetch_add(1, std::memory_order_relaxed);
     s->host = request->host;
     s->window = request->window;
-    s->update_pause();
     s->game_root = root.u8string();
     if (s->cancelled())
       return fail(error, ShinkiEmuCANCELLED, "RENPY_OPEN_CANCELLED", "Open was cancelled");
@@ -1245,7 +1211,6 @@ ShinkiEmuStatus input(ShinkiEmuSession value, const ShinkiEmuInputEvent *events,
     for (size_t i = original; i < s->inputs.size(); ++i) {
       if (s->inputs[i].event.kind == ShinkiEmuINPUT_WINDOW) {
         s->window = s->inputs[i].event.window;
-        s->update_pause();
       }
     }
     rollback.committed = true;
@@ -1253,7 +1218,7 @@ ShinkiEmuStatus input(ShinkiEmuSession value, const ShinkiEmuInputEvent *events,
     return ShinkiEmuOK;
   });
 }
-ShinkiEmuStatus control(ShinkiEmuSession value, uint32_t command,
+ShinkiEmuStatus control(ShinkiEmuSession value, uint32_t,
                        ShinkiEmuError *error) noexcept {
   return boundary(error, [&]() -> ShinkiEmuStatus {
     auto s = session_handle(value);
@@ -1264,13 +1229,8 @@ ShinkiEmuStatus control(ShinkiEmuSession value, uint32_t command,
     if (s->cancelled())
       return fail(error, ShinkiEmuCANCELLED, "RENPY_SESSION_CANCELLED",
                   "Session is cancelled");
-    if (command != ShinkiEmuCONTROL_PAUSE && command != ShinkiEmuCONTROL_RESUME)
       return fail(error, ShinkiEmuUNSUPPORTED, "RENPY_CONTROL_UNSUPPORTED",
-                  "Ren'Py supports pause and resume controls only");
-    s->user_paused = command == ShinkiEmuCONTROL_PAUSE;
-    s->update_pause();
-    s->signal();
-    return ShinkiEmuOK;
+                  "Unsupported session control");
   });
 }
 ShinkiEmuStatus state(ShinkiEmuSession value, ShinkiEmuSessionState *out,
@@ -1286,7 +1246,6 @@ ShinkiEmuStatus state(ShinkiEmuSession value, ShinkiEmuSessionState *out,
     out->output_epoch = s->output;
     out->state = s->failed            ? ShinkiEmuSESSION_FAILED
                  : s->done            ? ShinkiEmuSESSION_FINISHED
-                 : s->effective_pause ? ShinkiEmuSESSION_PAUSED
                                       : ShinkiEmuSESSION_RUNNING;
     if (s->failed)
       out->error = s->failure;
