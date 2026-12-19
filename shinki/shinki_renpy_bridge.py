@@ -36,7 +36,9 @@ _finder = _DisplayFinder()
 # Install before importing even renpy.pygame: event cimports this display's C API.
 if "renpy.pygame.display" in sys.modules:
     raise RuntimeError("The embedded display override must precede pygame imports.")
-if "renpy.pygame.display" not in sys.builtin_module_names:
+# The desktop SDK also registers its stock display as a built-in. Only the
+# statically linked Shinki override can publish frames without this finder.
+if not _shinki.builtin_display:
     sys.meta_path.insert(0, _finder)
 
 

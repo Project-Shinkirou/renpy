@@ -209,9 +209,12 @@ def probe(library, directories):
         query.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32))]
         query.restype = ctypes.c_int32
         api = ctypes.POINTER(ctypes.c_uint32)()
-        if query(3, ctypes.byref(api)) != 0 or not api or api[0] <= 8 or api[1] != 3:
-            raise RuntimeError(f"ABI v3 query failed: {library}")
-        if query(0, ctypes.byref(api)) != 1 or api:
+        if (query(4, ctypes.byref(api)) != 0 or not api
+                or ctypes.addressof(api.contents) % ctypes.alignment(ctypes.c_uint64)
+                or api[0] < 16 + 7 * ctypes.sizeof(ctypes.c_void_p) or api[1] != 4
+                or ctypes.cast(api, ctypes.POINTER(ctypes.c_uint64))[1] != 6001129280376143873):
+            raise RuntimeError(f"ABI v4 query failed: {library}")
+        if query(3, ctypes.byref(api)) != 1 or api:
             raise RuntimeError(f"unsupported ABI version was not rejected: {library}")
     finally:
         for directory in dll_dirs:

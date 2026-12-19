@@ -1,4 +1,4 @@
-// ShinkiEMU ABI v3 adapter for the original Ren'Py runtime.
+// ShinkiEMU ABI v4 adapter for the original Ren'Py runtime.
 #define PY_SSIZE_T_CLEAN
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -23,6 +23,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <string_view>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -741,7 +742,19 @@ PyModuleDef shinki_module = {PyModuleDef_HEAD_INIT,
                             nullptr,
                             nullptr,
                             nullptr};
-PyObject *PyInit__shinki() { return PyModule_Create(&shinki_module); }
+PyObject *PyInit__shinki() {
+#ifdef RENPY_BUILTIN_RUNTIME
+  constexpr int builtin_display = 1;
+#else
+  constexpr int builtin_display = 0;
+#endif
+  PyObject *module = PyModule_Create(&shinki_module);
+  if (module && PyModule_AddIntConstant(module, "builtin_display", builtin_display) < 0) {
+    Py_DECREF(module);
+    return nullptr;
+  }
+  return module;
+}
 
 std::string python_error() {
   // Never PyErr_Print: its SystemExit handling can exit the embedding host.
@@ -1218,21 +1231,6 @@ ShinkiEmuStatus input(ShinkiEmuSession value, const ShinkiEmuInputEvent *events,
     return ShinkiEmuOK;
   });
 }
-ShinkiEmuStatus control(ShinkiEmuSession value, uint32_t,
-                       ShinkiEmuError *error) noexcept {
-  return boundary(error, [&]() -> ShinkiEmuStatus {
-    auto s = session_handle(value);
-    std::lock_guard<std::mutex> lock(s->mutex);
-    if (s->done)
-      return fail(error, ShinkiEmuINVALID_STATE, "RENPY_SESSION_ENDED",
-                  "Session has ended");
-    if (s->cancelled())
-      return fail(error, ShinkiEmuCANCELLED, "RENPY_SESSION_CANCELLED",
-                  "Session is cancelled");
-      return fail(error, ShinkiEmuUNSUPPORTED, "RENPY_CONTROL_UNSUPPORTED",
-                  "Unsupported session control");
-  });
-}
 ShinkiEmuStatus state(ShinkiEmuSession value, ShinkiEmuSessionState *out,
                      ShinkiEmuError *error) noexcept {
   if (out)
@@ -1371,26 +1369,22 @@ ShinkiEmuStatus extension(ShinkiEmuBytes name, uint32_t version,
   if (!out)
     return ShinkiEmuINVALID_ARGUMENT;
   *out = nullptr;
-  constexpr char id[] = "shinki.module_owner";
-  if (!name.data || name.len != sizeof(id) - 1 ||
-      std::memcmp(name.data, id, sizeof(id) - 1) != 0 ||
-      version != ShinkiEmuMODULE_OWNER_VERSION)
-    return ShinkiEmuUNSUPPORTED;
-  *out = &owner_api;
-  return ShinkiEmuOK;
+  if (version == 1 && name.data) {
+    const std::string_view key(reinterpret_cast<const char *>(name.data), name.len);
+    static const ShinkiEmuDiagnosticsSinkV1 diagnostics_api{{sizeof(diagnostics_api), 1}, initialize};
+    static const ShinkiEmuProbeV1 probe_api{{sizeof(probe_api), 1}, probe};
+    static const ShinkiEmuCpuFrameV1 frame_api{{sizeof(frame_api), 1}, frame};
+    if (key == "shinki.emu.diagnostics") *out = &diagnostics_api;
+    if (key == "shinki.emu.probe") *out = &probe_api;
+    if (key == "shinki.emu.cpu_frame") *out = &frame_api;
+    if (key == "shinki.module_owner") *out = &owner_api;
+    if (*out) return ShinkiEmuOK;
+  }
+  return ShinkiEmuUNSUPPORTED;
 }
-const ShinkiEmuCoreApi api{{sizeof(ShinkiEmuCoreApi), ShinkiEmuABI_VERSION},
-                          initialize,
-                          describe,
-                          probe,
-                          open,
-                          input,
-                          control,
-                          state,
-                          frame,
-                          cancel,
-                          close,
-                          extension};
+const ShinkiEmuCoreApi api{
+    {sizeof(ShinkiEmuCoreApi), ShinkiEmuABI_VERSION}, ShinkiEmuCORE_LAYOUT,
+    describe, open, input, state, cancel, close, extension};
 } // namespace
 #ifdef RENPY_STATIC
 extern "C" ShinkiEmuStatus shinki_emu_renpy_set_resource_root(
