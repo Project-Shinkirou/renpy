@@ -12,7 +12,25 @@ import warnings
 
 import _shinki
 
-_RUNTIME = os.path.dirname(os.path.abspath(__file__))
+
+def _runtime_directory():
+    path = os.path.dirname(os.path.abspath(__file__))
+    # Manager loads DLLs by extended Windows paths. Ren'Py appends
+    # "/renpy/common", which Windows cannot resolve with the extended prefix.
+    if sys.platform == "win32" and path.startswith("\\\\?\\"):
+        candidate = path[4:]
+        if candidate.startswith("UNC\\"):
+            candidate = "\\\\" + candidate[4:]
+        if os.path.isabs(candidate):
+            try:
+                if os.path.samefile(path, candidate):
+                    return candidate
+            except OSError:
+                pass
+    return path
+
+
+_RUNTIME = _runtime_directory()
 _active = False
 _closing = False
 _owner = None
