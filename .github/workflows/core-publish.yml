@@ -48,9 +48,9 @@ jobs:
       fail-fast: false
       matrix:
         target: ${{ fromJSON(needs.preflight.outputs.targets) }}
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@c1fa33b650c684a1d98752bf34e02a90864377c4
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922
     with:
-      corekit-rev: c1fa33b650c684a1d98752bf34e02a90864377c4
+      corekit-rev: e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922
       runner: ${{ matrix.target == 'x86_64-pc-windows-msvc' && 'windows-2022' || contains(matrix.target, '-apple-darwin') && 'macos-15-intel' || 'ubuntu-24.04' }}
       target: ${{ matrix.target }}
       mode: standalone
@@ -64,9 +64,9 @@ jobs:
     permissions:
       contents: write
       actions: read
-    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@7e102fa5db81be09e2eb8244eb6a1ddccaea7625
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922
     with:
-      corekit-rev: 7e102fa5db81be09e2eb8244eb6a1ddccaea7625
+      corekit-rev: e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922
       plugin-id: renpy
       targets: ${{ needs.preflight.outputs.targets }}
       attribution: ${{ needs.preflight.outputs.attribution }}

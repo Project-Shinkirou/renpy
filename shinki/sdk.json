@@ -7,7 +7,7 @@
   "python": "3.12.7",
   "cython": "3.2.4",
   "sdl": "2.0.20",
-  "abi_revision": "86b061971e5cd4e6a249e9d159ab939128d3d086",
+  "abi_revision": "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922",
   "android": {
     "renpy_build": "7bfab40c1174f622f644b24669afd5fb167fbb79",
     "python": "3.12.8",

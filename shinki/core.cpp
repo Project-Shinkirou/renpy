@@ -1024,7 +1024,7 @@ ShinkiEmuStatus describe(ShinkiEmuDescriptor *out,
             bytes("renpy"),
             bytes("renpy"),
             bytes("0.1.0"),
-            ShinkiEmuCAP_CPU_SURFACE,
+            shinki_cpu_behavior,
             formats,
             3,
             nullptr,
@@ -1384,7 +1384,7 @@ ShinkiEmuStatus extension(ShinkiEmuBytes name, uint32_t version,
 }
 const ShinkiEmuCoreApi api{
     {sizeof(ShinkiEmuCoreApi), ShinkiEmuABI_VERSION}, ShinkiEmuCORE_LAYOUT,
-    describe, open, input, state, cancel, close, extension};
+    describe, open, input, state, cancel, close, shinki_extensions_v1<extension>};
 } // namespace
 #ifdef RENPY_STATIC
 extern "C" ShinkiEmuStatus shinki_emu_renpy_set_resource_root(
