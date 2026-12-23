@@ -15,6 +15,10 @@
 #include "vendor/shinki-emu-abi/include/shinki_emu.h"
 #include <Python.h>
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#define SDL_MAIN_HANDLED
+#include <SDL3/SDL_main.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -826,6 +830,12 @@ void initialize_python(bool &owns_python) {
   // This reference selects the override before librenpy's original display object.
   if (PyImport_AppendInittab("renpy.pygame.display", &PyInit_renpy_pygame_display) < 0)
     throw Failure(ShinkiEmuCORE_ERROR, "RENPY_BUILTIN_REGISTRATION", "Cannot register the embedded display override");
+#endif
+#ifdef __ANDROID__
+  // The host owns NativeActivity. Our private SDL never enters SDLActivity.
+  SDL_SetMainReady();
+  if (!SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE))
+    throw Failure(ShinkiEmuCORE_ERROR, "RENPY_ANDROID_VIDEO", "Cannot select the private offscreen renderer");
 #endif
   init_librenpy();
   PyPreConfig pre; PyPreConfig_InitIsolatedConfig(&pre); pre.utf8_mode = 1; check(Py_PreInitialize(&pre));

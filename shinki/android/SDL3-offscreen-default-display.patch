@@ -1,0 +1,67 @@
+--- a/src/video/SDL_egl.c
++++ b/src/video/SDL_egl.c
+@@ -621,4 +621,20 @@
+         return SDL_SetError("SDL_EGL_LoadLibraryOnly() has not been called or has failed.");
+     }
++
++#ifdef SDL_PLATFORM_ANDROID
++    // ShinkiEMU owns presentation. Android exposes a default EGL display,
++    // without requiring desktop device enumeration or an Activity surface.
++    if (device != 0) {
++        return SDL_SetError("Android offscreen rendering requires the default device");
++    }
++    _this->egl_data->egl_display = _this->egl_data->eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    if (_this->egl_data->egl_display == EGL_NO_DISPLAY ||
++        !_this->egl_data->eglInitialize(_this->egl_data->egl_display, NULL, NULL)) {
++        return SDL_SetError("Could not initialize Android EGL");
++    }
++    SDL_EGL_GetVersion(_this);
++    _this->egl_data->is_offscreen = true;
++    return true;
++#endif
+
+     // Check for all extensions that are optional until used and fail if any is missing
+--- a/src/video/SDL_video.c
++++ b/src/video/SDL_video.c
+@@ -114,5 +114,5 @@
+     &UIKIT_bootstrap,
+ #endif
+-#ifdef SDL_VIDEO_DRIVER_ANDROID
++#if defined(SDL_VIDEO_DRIVER_ANDROID) && !defined(SDL_VIDEO_DRIVER_OFFSCREEN)
+     &Android_bootstrap,
+ #endif
+@@ -4447,5 +4447,5 @@
+ #endif
+
+-#ifdef SDL_PLATFORM_ANDROID
++#if defined(SDL_PLATFORM_ANDROID) && !defined(SDL_VIDEO_DRIVER_OFFSCREEN)
+     {
+         extern bool Android_JNI_ShouldMinimizeOnFocusLoss(void);
+--- a/src/audio/aaudio/SDL_aaudio.c
++++ b/src/audio/aaudio/SDL_aaudio.c
+@@ -540,5 +540,7 @@
+ static void AAUDIO_Deinitialize(void)
+ {
++#if ALLOW_MULTIPLE_ANDROID_AUDIO_DEVICES
+     Android_StopAudioHotplug();
++#endif
+
+     LOGI(SDL_FUNCTION);
+@@ -578,5 +580,7 @@
+     }
+
++#ifndef SDL_VIDEO_DRIVER_OFFSCREEN
+     impl->ThreadInit = Android_AudioThreadInit;
++#endif
+     impl->Deinitialize = AAUDIO_Deinitialize;
+     impl->OpenDevice = AAUDIO_OpenDevice;
+--- a/src/audio/openslES/SDL_openslES.c
++++ b/src/audio/openslES/SDL_openslES.c
+@@ -759,5 +759,7 @@
+     // Set the function pointers
+     // impl->DetectDevices = OPENSLES_DetectDevices;
++#ifndef SDL_VIDEO_DRIVER_OFFSCREEN
+     impl->ThreadInit = Android_AudioThreadInit;
++#endif
+     impl->OpenDevice = OPENSLES_OpenDevice;
+     impl->WaitDevice = OPENSLES_WaitDevice;

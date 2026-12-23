@@ -63,14 +63,45 @@ The 3,039,232 byte float32 stereo capture peaked at 0.08837. At 48 kHz,
 250 ms FFT windows showed 440 Hz, silence and 440 Hz again across the
 scripted music pause. This exercises channel pause, not OS sleep or GL loss.
 
+## Android integration candidate
+
+Build helper 34bdd70e7a560ba46bcb4feef4a02f91e68f401b selects the Android
+patch and Cubism archive by SDK version. The 8.5.3 route retains SDL2.
+For 8.6.2 the upstream host unpack task applies the private EGL patch and
+the Android tasks build SDL3 and SDL3_image. The helper accepts a matching
+RENPY_STATIC_ROOT or invokes the recipe on a provisioned Linux x86-64 host.
+Use the official renpy-build checkout at e81edff3e5260a3bd505178126d1cc48aa4655f4.
+Its host compiler names use LLVM 22 and its generator uses uv. The native
+source recipe requires the Linux NDK r29 ZIP. The final Android wrapper
+uses NDK 30.0.16248370. Keep both jobs and CMake parallelism at two.
+
+    python3 -B shinki/test_android_recipe.py /path/to/renpy-build
+    CARGO_BUILD_JOBS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 python3 -B .shinki/core-ci.py --target aarch64-linux-android --mode standalone --out /tmp/renpy862-arm64
+    CARGO_BUILD_JOBS=2 CMAKE_BUILD_PARALLEL_LEVEL=2 python3 -B .shinki/core-ci.py --target x86_64-linux-android --mode standalone --out /tmp/renpy862-x64
+
+The upstream task configuration test passed for both architectures in Arch
+WSL. With the available NDK r30 Clang targeting Android API 28, the patched
+SDL 3.4.18 EGL, video, offscreen, AAudio and OpenSL ES translation units
+compiled for both ABIs. An additional arm64 CMake Release build produced
+libSDL3.a (SHA256 c7697157bc870d503a977c2b801535aa55b23f4df8a82e790f2d47495ba1e494).
+Linking the entire archive with --whole-archive and --no-undefined against
+the Android system libraries succeeded. A second arm64 link verified the
+SDL_SetMainReady and SDL_SetHintWithPriority startup calls after including
+SDL_main.h with SDL_MAIN_HANDLED. This check covered the private SDL
+patch on the pinned SDL source, separately from the full renpy-build graph.
+
 ## Release blockers
 
-Static 8.6.2 builds require RENPY_STATIC_ROOT containing SDL3 headers,
-lib/libSDL3.a and the matching target Python and Ren’Py archives.
-The Android and iOS SDL2 recipes, offscreen patch and source notices
-remain historical. Reconcile those with renpy-build e81edff3e5260a3bd505178126d1cc48aa4655f4
-and check mobile symbol isolation and graphics lifecycle before release.
-Linux, macOS and mobile binaries were not built. Release sequence 10 and
-the existing catalog and signing inputs have not been promoted or republished.
+The Windows producer rejected its host before the build, as expected.
+The WSL producer stopped when rustup rejected an obsolete distribution
+manifest for the pinned 1.99.1 toolchain. Provision Rust 1.99.1 from a
+current distribution manifest, ccache, LLVM 22 and the NDK r29 input.
+Set ANDROID_NDK_HOME to the Linux NDK 30.0.16248370 wrapper toolchain.
+No local r29 Linux archive, LLVM 22 host tool set or complete Android
+CPython/renpy static root was available. Device lifecycle, GL context loss,
+private symbol isolation, Python package inventory and mobile license review
+remain open. The iOS recipe still requires an SDL3 port and Xcode.
+Linux and macOS desktop binaries and complete mobile cores were not built.
+Release sequence 10 and signing inputs have not been promoted or republished.
 The official Web page still requires DOM ownership and lacks the Manager
 Worker query entry point. No Web core is advertised.

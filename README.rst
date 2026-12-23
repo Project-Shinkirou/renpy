@@ -54,15 +54,14 @@ Android runtime sources
 -----------------------
 
 ``shinki/android_runtime.py`` builds the real CPython, Ren'Py builtin modules,
-SDL2 and native dependency archives from official ``renpy-build`` revision
-``7bfab40c1174f622f644b24669afd5fb167fbb79`` and Ren'Py source revision
-``39895c1e017f0b36ffea2447d97eccd69d76ee1c`` for the previous release.
-These mobile instructions require a new SDL3 recipe before use with 8.6.2. Use a dedicated Ubuntu 24.04
+SDL3 and native dependency archives from official ``renpy-build`` revision
+``e81edff3e5260a3bd505178126d1cc48aa4655f4`` and Ren'Py source revision
+``b31387f3cdc2f642d65e4ecedbea2f47587d90cc``. Use a dedicated Linux x86-64
 build root provisioned with the upstream build prerequisites, Cython 3.2.4,
-NDK r29's Linux archive and the official ``CubismSdkForNative-4-r.6.2.zip``
+NDK r29's Linux archive and the official ``CubismSdkForNative-5-r.5.zip``
 header SDK in ``tars``. ``shinki/sdk.json`` records their URLs and SHA256
 checksums. The script verifies both source revisions and both SDK archive
-checksums and limits native jobs to three::
+checksums and limits native jobs to two::
 
     python3 shinki/android_runtime.py --build-root /path/to/renpy-build \
         --host-python /path/to/python3.12 --target aarch64-linux-android \
@@ -76,12 +75,12 @@ are preserved. The Cubism Core implementation is not linked or copied:
 upstream loads a game-supplied library at runtime. Its proprietary license
 remains separate from Ren'Py's license.
 
-This private SDL2 build uses an EGL pbuffer on Android's default display,
-not an SDLActivity window. SDL2 selects native AAudio or OpenSL ES playback
-and uses pthread priority without calling the SDLActivity audio-thread API.
+This private SDL3 build uses an EGL pbuffer on Android's default display,
+not an SDLActivity window. SDL3 selects native AAudio or OpenSL ES playback
+without calling the SDLActivity audio-thread API.
 The adapter selects GLES2 on Android. Native C and C++ symbols are renamed
 throughout the runtime archives, with a matching C header for adapter/display
-compilation, separating SDL2, its codecs and HarfBuzz from other cores.
+compilation, separating SDL3, its codecs and HarfBuzz from other cores.
 The staged Python packages come from the exact source/wheel inventory in
 ``licenses/renpy/python-sources.json``; host-native acceleration modules are
 not copied into Android resources.

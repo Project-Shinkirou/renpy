@@ -22,7 +22,7 @@ TARGETS = {
     "x86_64-linux-android": "Linux",
 }
 LINUX_PACKAGES = "build-essential cmake ninja-build pkg-config libssl-dev libbz2-dev liblzma-dev libffi-dev libsqlite3-dev libreadline-dev libexpat1-dev zlib1g-dev libasound2t64 libpulse0 libusb-1.0-0 libgl1 libxinerama1 libxcursor1"
-ANDROID_PACKAGES = "build-essential cmake ninja-build pkg-config nasm yasm ccache clang-18 llvm-18 lld-18 autoconf autoconf-archive automake libtool-bin python3-jinja2 patch unzip zip bc libssl-dev libbz2-dev liblzma-dev libffi-dev libsqlite3-dev libreadline-dev libexpat1-dev zlib1g-dev libavcodec-dev libavformat-dev libswresample-dev libswscale-dev libfreetype6-dev libfribidi-dev libsdl2-dev libsdl2-image-dev libsdl2-gfx-dev libsdl2-mixer-dev libsdl2-ttf-dev libjpeg-dev libharfbuzz-dev libassimp-dev"
+ANDROID_PACKAGES = "build-essential cmake ninja-build pkg-config nasm yasm ccache clang-22 llvm-22 lld-22 autoconf autoconf-archive automake libtool-bin python3-jinja2 patch unzip zip bc libssl-dev libbz2-dev liblzma-dev libffi-dev libsqlite3-dev libreadline-dev libexpat1-dev zlib1g-dev libavcodec-dev libavformat-dev libswresample-dev libswscale-dev libfreetype6-dev libfribidi-dev libjpeg-dev libharfbuzz-dev libassimp-dev"
 APPLE_PACKAGES = "ninja pkgconf"
 
 

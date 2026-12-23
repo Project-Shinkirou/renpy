@@ -13,8 +13,8 @@
     "python": "3.12.8",
     "ndk_url": "https://dl.google.com/android/repository/android-ndk-r29-linux.zip",
     "ndk_sha256": "4abbbcdc842f3d4879206e9695d52709603e52dd68d3c1fff04b3b5e7a308ecf",
-    "cubism_url": "https://cubism.live2d.com/sdk-native/bin/CubismSdkForNative-4-r.6.2.zip",
-    "cubism_sha256": "312b24904824568fd5d6ce13881f00ebcb81aa610e4964d3c28539f1bcbf4e87"
+    "cubism_url": "https://cubism.live2d.com/sdk-native/bin/CubismSdkForNative-5-r.5.zip",
+    "cubism_sha256": "7ff3a4bbc19c0a8728965aa522ab77eb11b252916453e68a8a78d3b71188bb12"
   },
   "ios": {
     "url": "https://www.renpy.org/dl/8.6.2/renpy-8.6.2-renios.zip",

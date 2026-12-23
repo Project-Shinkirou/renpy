@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import threading
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 import zipfile
 
@@ -37,7 +37,8 @@ def digest(path):
 def stage(root, destination, target):
     arch = ARCHITECTURES[target]
     install = root / "tmp" / f"install.android-{arch}"
-    for name in ("lib/libpython3.12.a", "lib/librenpy.a", "lib/libSDL2.a", "include/python3.12/Python.h"):
+    for name in ("lib/libpython3.12.a", "lib/librenpy.a", "lib/libSDL3.a", "lib/libSDL3_image.a",
+                 "include/SDL3/SDL.h", "include/python3.12/Python.h"):
         if not (install / name).is_file():
             raise RuntimeError(f"Official Android build omitted {install / name}")
     destination.mkdir(parents=True, exist_ok=False)
@@ -48,9 +49,9 @@ def stage(root, destination, target):
             raise RuntimeError("Pinned CPython source omitted its license")
         with license_file:
             (destination / "LICENSE-CPython.txt").write_bytes(license_file.read())
-    with zipfile.ZipFile(root / "tars/CubismSdkForNative-4-r.6.2.zip") as source:
+    with zipfile.ZipFile(root / "tars/CubismSdkForNative-5-r.5.zip") as source:
         (destination / "LICENSE-Cubism-Headers.md").write_bytes(
-            source.read("CubismSdkForNative-4-r.6.2/Core/LICENSE.md"))
+            source.read("CubismSdkForNative-5-r.5/Core/LICENSE.md"))
     libraries = destination / "lib"
     libraries.mkdir()
     for archive in sorted((install / "lib").glob("*.a")):
@@ -86,7 +87,7 @@ def stage(root, destination, target):
     pkgconfig = libraries / "pkgconfig"
     pkgconfig.mkdir()
     (pkgconfig / "shinki-renpy-runtime.pc").write_text(
-        "Name: shinki-renpy-runtime\nDescription: Pinned private Ren'Py Android runtime\nVersion: 8.5.3\n"
+        "Name: shinki-renpy-runtime\nDescription: Pinned private Ren'Py Android runtime\nVersion: 8.6.2\n"
         "Libs: -lGLESv1_CM -lGLESv2 -lEGL -lOpenSLES -llog -landroid -ldl -lz -lm\n", encoding="utf-8")
     resources = destination / "Resources/lib"
     resources.mkdir(parents=True)
@@ -134,12 +135,44 @@ def stage(root, destination, target):
         "target": target, "renpy_build": BUILD_REVISION, "renpy_source": SOURCE_REVISION,
         "ndk_sha256": NDK_SHA256, "private_symbols": len(symbols),
         "builder_sha256": digest(Path(__file__)),
-        "sdl_patch_sha256": digest(Path(__file__).parent / "android/SDL2-offscreen-default-display.patch"),
+        "sdl_patch_sha256": digest(Path(__file__).parent / "android/SDL3-offscreen-default-display.patch"),
         "sdk_sha256": digest(SDK_FILE),
         "python_sources_sha256": digest(PYTHON_SOURCES),
         "archives": {p.name: digest(p) for p in archives},
     }
     (destination / "runtime.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+
+def configure_android(recipe):
+    import renpybuild.run
+    import tasks  # Register upstream annotations before applying Android overrides.
+    from renpybuild.task import annotator, tasks as native_tasks
+
+    # Upstream uses its own ThreadPoolExecutor for generated native objects.
+    renpybuild.run.ThreadPoolExecutor = lambda: ThreadPoolExecutor(max_workers=2)
+    patch = recipe / "android/SDL3-offscreen-default-display.patch"
+    options = "-DSDL_OFFSCREEN=ON -DSDL_ANDROID_JAR=OFF"
+
+    @annotator
+    def offscreen(context):
+        if context.name == "sdl3" and context.platform == "android":
+            context.var("cmake_args", context.get("cmake_args") + " " + options, expand=False)
+
+    # Preserve RAPT's Python android_module task. Only Java/APK staging is
+    # owned by Manager.
+    packaging = {("rapt", "copy"), ("sdl3", "rapt"), ("pyjnius", "rapt")}
+    native_tasks[:] = [t for t in native_tasks if (t.name, t.task) not in packaging]
+    unpack = next(t for t in native_tasks if (t.name, t.task) == ("sdl3", "unpack"))
+    original_unpack = unpack.function
+
+    def unpack_offscreen(context):
+        # This is a host task, even for an Android-only build.
+        original_unpack(context)
+        subprocess.run(["patch", "--batch", "--forward", "-p1", "-i", str(patch)],
+                       cwd=context.cwd, check=True)
+
+    unpack.function = unpack_offscreen
+    return options + "\n" + digest(patch)
 
 
 def main():
@@ -160,7 +193,7 @@ def main():
             parser.error(f"source revision mismatch: {checkout}, expected {revision}")
     if digest(root / "tars/android-ndk-r29-linux.zip") != NDK_SHA256:
         parser.error("official Android NDK r29 archive checksum mismatch")
-    cubism = root / "tars/CubismSdkForNative-4-r.6.2.zip"
+    cubism = root / "tars/CubismSdkForNative-5-r.5.zip"
     if digest(cubism) != SDK["android"]["cubism_sha256"]:
         parser.error("official Cubism header SDK archive checksum mismatch")
     cubism_header = root / f"tmp/install.android-{ARCHITECTURES[args.target]}/cubism/Core/include/Live2DCubismCore.h"
@@ -170,68 +203,26 @@ def main():
         parser.error("output must be new; preserve previous verified runtime outputs")
     os.chdir(root)
     sys.path.insert(0, str(root))
-    os.environ["MAKEFLAGS"] = "-j3"
-    os.environ["CMAKE_BUILD_PARALLEL_LEVEL"] = "3"
+    os.environ["MAKEFLAGS"] = "-j2"
+    os.environ["CMAKE_BUILD_PARALLEL_LEVEL"] = "2"
     host_tools = root / "tmp/shinki-host-tools"
     host_tools.mkdir(parents=True, exist_ok=True)
     cython = host_tools / "cython"
     cython.write_text(f"#!/bin/sh\nexec {shlex.quote(str(host_python))} -m cython \"$@\"\n", encoding="utf-8")
     cython.chmod(0o755)
     os.environ["PATH"] = str(host_tools) + os.pathsep + os.environ["PATH"]
-    os.cpu_count = lambda: 3
-    import renpybuild.run
-    from renpybuild.task import annotator
-    # Only the real offscreen EGL backend owns a hidden backing context. The
-    # Manager's NativeActivity continues to own Android presentation and input.
-    @annotator
-    def offscreen(context):
-        if context.name == "sdl2" and context.platform == "android":
-            context.var("configure", "./configure --enable-video-offscreen")
-        if context.name == "librenpy":
-            context.include("{{ renpy }}/tmp/gen3-static")
-    import tasks
-    from renpybuild.task import tasks as native_tasks
-    # Manager supplies NativeActivity and the APK. RAPT's standalone Java/APK
-    # packaging rows are not prerequisites of the native archive closure.
-    standalone_packaging = {("rapt", "copy"), ("sdl2", "rapt"), ("pyjnius", "rapt")}
-    native_tasks[:] = [task for task in native_tasks
-                       if (task.name, task.task) not in standalone_packaging]
-    unpack = next(task for task in native_tasks if task.name == "sdl2" and task.task == "unpack")
-    original_unpack = unpack.function
-    def unpack_offscreen(context):
-        original_unpack(context)
-        if context.platform == "android":
-            subprocess.run(["patch", "-p1", "-i", str(recipe / "android/SDL2-offscreen-default-display.patch")],
-                           cwd=context.cwd, check=True)
-    unpack.function = unpack_offscreen
-    slots = threading.Semaphore(3)
-    original_init = renpybuild.run.RunCommand.__init__
-    original_run = renpybuild.run.RunCommand.run
-    def bounded_init(self, command, context):
-        slots.acquire()
-        try:
-            original_init(self, command, context)
-        except BaseException:
-            slots.release()
-            raise
-    def bounded_run(self):
-        try:
-            original_run(self)
-        finally:
-            slots.release()
-    renpybuild.run.RunCommand.__init__ = bounded_init
-    renpybuild.run.RunCommand.run = bounded_run
-    # Include the compile option in the source-build cache identity.
+    os.cpu_count = lambda: 2
+    identity = configure_android(recipe)
     marker = root / "tmp/shinki-android-offscreen"
-    identity = "--enable-video-offscreen\n" + digest(recipe / "android/SDL2-offscreen-default-display.patch")
     if not marker.exists() or marker.read_text(encoding="utf-8") != identity:
         complete = root / "tmp/complete"
         if complete.exists():
-            for entry in complete.glob("*-sdl2.android-*"):
+            (complete / "unpack-sdl3.host").unlink(missing_ok=True)
+            for entry in complete.glob("*-sdl3.android-*"):
                 entry.unlink()
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(identity, encoding="utf-8")
-    sys.argv = [sys.argv[0], "--platform", "android", "--arch", ARCHITECTURES[args.target], "--python", "3", "--stop", "librenpy"]
+    sys.argv = [sys.argv[0], "--platform", "android", "--arch", ARCHITECTURES[args.target], "--stop", "librenpy"]
     from renpybuild.__main__ import main as build
     build()
     stage(root, output_root, args.target)
