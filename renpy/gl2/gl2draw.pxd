@@ -23,9 +23,12 @@ from renpy.display.matrix cimport Matrix, Matrix2D
 cimport renpy.display.render as render
 from renpy.gl2.gl2texture cimport TextureLoader
 from renpy.gl2.gl2polygon cimport Polygon
+from renpy.gl2.gl2statecache cimport GLStateCache
 from renpy.display.render cimport Render
 
 from renpy.uguu.gl cimport *
+
+cdef void clear_color_buffer(int x, int y, int width, int height) noexcept nogil
 
 cdef class GL2Draw:
 
@@ -48,13 +51,17 @@ cdef class GL2Draw:
     cdef public object display_info
     cdef public tuple clip_cache
     cdef public tuple default_clip
-    cdef public float dpi_scale
+    cdef public double dpi_scale
     cdef public object shader_cache
+    cdef public set gl_extensions
     cdef public bint ever_set_position
+
+    # Tracks the window size and position, so they're saved only once stable.
+    cdef public object window_geometry_debouncer
 
     cdef public tuple clip_rtt_box
 
-    cdef public float draw_per_phys
+    cdef public double draw_per_phys
     cdef public tuple drawable_viewport
 
     cdef public object draw_per_virt
@@ -91,6 +98,12 @@ cdef class GL2Draw:
     # The texture_loader singleton.
     cdef public TextureLoader texture_loader
 
+    cdef public GLStateCache state_cache
+
+    # The vertex array object bound for the lifetime of a core-profile
+    # context, which has no default one.
+    cdef GLuint default_vao
+
     # The default FBO.
     cdef public GLuint default_fbo
 
@@ -99,6 +112,10 @@ cdef class GL2Draw:
 
     # Was the window maximized?
     cdef public bint maximized
+
+    cdef bint context_uses_core_profile(self, object version) except *
+
+    cdef void create_default_vao(self) noexcept nogil
 
     cdef void change_fbo(self, GLuint fbo)
 
@@ -146,14 +163,21 @@ cdef class GL2DrawingContext:
     # Has depth been enabled?
     cdef bint has_depth
 
+    # How many pixels of the framebuffer being drawn into there are per unit of the render being drawn, horizontally.
+    # This is the drawable pixels per virtual pixel for the screen, and texels per unit of the render for a texture.
+    cdef float pixels_per_unit
+
     # Enables or disables face culling. None if disabled. If enabled, "cw" or "ccw", giving the
     # winding order in the Ren'Py virtual coordinate system.
     cdef object cull_face
 
+    cdef GLStateCache state_cache
 
     cdef GL2DrawingContext child_context(self)
 
     cdef dict merge_properties(self, dict old, dict child)
+
+    cpdef void merge_uniforms(self, dict uniforms)
 
     cdef void correct_pixel_perfect(self)
 

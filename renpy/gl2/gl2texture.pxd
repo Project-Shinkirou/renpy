@@ -23,6 +23,7 @@ from renpy.uguu.gl cimport *
 from renpy.gl2.gl2shader cimport Program
 from renpy.gl2.gl2model cimport GL2Model
 from renpy.gl2.gl2draw cimport GL2Draw
+from renpy.pygame.surface cimport Surface
 
 cdef class TextureLoader:
 
@@ -30,14 +31,19 @@ cdef class TextureLoader:
     cdef GL2Draw draw
 
     # All the texture number currently allocated by this loader.
-    cdef set allocated
+    cdef readonly set allocated
 
-    # A list of (number, generation) pairs for textures that need to be freed.
-    cdef list free_list
+    # A list of texture numbers that need to be freed.
+    cdef readonly list free_list
+
+    # Increases each time the OpenGL context is replaced. A texture
+    # is only freed if it was created in the current generation, so a texture
+    # that outlives its context can't delete a texture in the new one.
+    cdef public unsigned long long generation
 
     # The total size (in bytes) of all the textures that have been allocated
     # but not deallocated.
-    cdef object total_texture_size
+    cdef readonly object total_texture_size
 
     # The program used for fast texture loading
     cdef Program ftl_program
@@ -60,18 +66,32 @@ cdef class GLTexture(GL2Model):
     # Has this texture been loaded yet?
     cdef public bint loaded
 
+    # The loader generation the texture number was created in.
+    cdef public unsigned long long generation
+
     # If we are doing in-place loading, this is the data that's used for
     # that.
-    cdef object surface
+    cdef Surface surface
 
     # The texture loader associated with this texture.
     cdef TextureLoader loader
+
+    cdef void set_number(GLTexture self, GLuint number)
 
     # The width and height of the texture. (Which may be a different size
     # than the model, if the texture is being rendered in the drawable
     # space.
     cdef public int texture_width
     cdef public int texture_height
+
+    # The oversample this texture was rendered at, if it was created by rendering a Render to a
+    # texture. None for other textures, such as loaded images.
+    cdef public object render_oversample
+
+    # An (x offset, y offset, x scale, y scale) tuple that transforms a texture coordinate uv for the Render
+    # this texture was rendered from into one for this texture, as offset + uv * scale. This is (0, 0, 1, 1)
+    # unless the texture was cropped with the crop_texture property.
+    cdef public object to_crop
 
     # Borders
     cdef public int bl
@@ -82,6 +102,7 @@ cdef class GLTexture(GL2Model):
     # The last texture states set in gl2uniform.
     cdef public GLint wrap_s
     cdef public GLint wrap_t
+    cdef public GLint wrap_r
     cdef public GLfloat anisotropy
 
     cdef public GLint mag_filter
@@ -90,6 +111,8 @@ cdef class GLTexture(GL2Model):
     cdef public GLint default_min_filter
 
     cdef bint has_mipmaps(self)
+
+    cdef bint from_yuv_plane_pointer(self, const unsigned char *data, int width, int height, GLenum format, bint mipmap)
 
     cpdef subsurface(GLTexture self, t)
 

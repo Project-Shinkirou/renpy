@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from types import FrameType
 
 import sys
+import traceback
 import time
 
 import renpy
@@ -65,10 +66,14 @@ def check_infinite_loop():
         il_second_deadline = 0
         return
 
+    # The first deadline has passed. Give the game one second to show that it's still making
+    # progress (not_infinite_loop, or an interaction, will push out the first deadline and
+    # cancel this) before reporting an infinite loop.
     if il_second_deadline == 0:
         il_second_deadline = now + 1
+        return
 
-    if now < il_second_deadline:
+    if now >= il_second_deadline:
         il_second_deadline = 0
         il_first_deadline = now + 60
         raise Exception("Possible infinite loop.")
@@ -93,7 +98,9 @@ def not_infinite_loop(delay):
         delay *= 5
 
     global il_first_deadline
+    global il_second_deadline
     il_first_deadline = time.time() + delay
+    il_second_deadline = 0
 
 
 class Delete(object):
@@ -518,11 +525,39 @@ class Context(renpy.object.Object):
 
         te = renpy.error.report_exception(e, editor=False)
 
+        try:
+            handled = self.run_exception_handlers(te)
+
+        except renpy.game.CONTROL_EXCEPTIONS:
+            raise
+
+        except Exception:
+            # As before 8.4, an error in a handler leaves the original
+            # exception unhandled. Report the error, rather than hiding it.
+            try:
+                print("While handling an exception, another exception occurred:", file=sys.stderr)
+                traceback.print_exc(file=sys.stderr, chain=False)
+            except Exception:
+                pass
+
+            handled = False
+
+        if not handled:
+            raise e
+
+    def run_exception_handlers(self, te: renpy.error.TracebackException) -> bool:
+        """
+        Runs the handlers for an exception reported as `te`: the context's own handler, which handles every
+        exception, then config.exception_handler, then Ren'Py's default handler, which may show the exception
+        screen. Returns True if one of them handled the exception, and False if it should be re-raised.
+        Handlers may raise control exceptions, such as to jump or roll back.
+        """
+
         # Local exception handler, if any. This should handle all cases
         # of the exception.
         if self.exception_handler is not None:
             self.exception_handler(te)
-            return
+            return True
 
         # Creator-defined exception handler. Returns True
         # if exception handled.
@@ -535,15 +570,15 @@ class Context(renpy.object.Object):
 
             except TypeError:
                 if renpy.config.exception_handler(*te):  # type: ignore
-                    return
+                    return True
 
             else:
                 if renpy.config.exception_handler(te):
-                    return
+                    return True
 
         # RenPy default exception handler. Returns True
         # if exception NOT handled.
-        renpy.display.error.report_exception(te)
+        return not renpy.display.error.report_exception(te)
 
     def report_traceback(self, name: str, last: bool):
         if last:
@@ -691,8 +726,8 @@ class Context(renpy.object.Object):
                     self.translate_interaction = None
 
                     # This could raise CONTROL_EXCEPTIONS that are handled
-                    # as if it happened in node execute. Other exceptions
-                    # are chained to original and reported after program exit.
+                    # as if it happened in node execute, or re-raise the
+                    # original exception if no handler handled it.
                     self.handle_exception()
 
                 node = self.next_node
@@ -940,19 +975,26 @@ class Context(renpy.object.Object):
             self.predict_return_stack = return_stack
 
             try:
-                for n in node.predict():
-                    if n is None:
-                        continue
+                old_statement = renpy.display.predict.statement
+                renpy.display.predict.statement = node
 
-                    if n not in seen:
-                        npi = NewPredictInfo()
-                        npi.node = n
-                        npi.images = self.images
-                        npi.predict_return_stack = self.predict_return_stack
-                        npi.tlids = renpy.display.predict.tlids
+                try:
+                    for n in node.predict():
+                        if n is None:
+                            continue
 
-                        nodes.append(npi)
-                        seen.add(n)
+                        if n not in seen:
+                            npi = NewPredictInfo()
+                            npi.node = n
+                            npi.images = self.images
+                            npi.predict_return_stack = self.predict_return_stack
+                            npi.tlids = renpy.display.predict.tlids
+
+                            nodes.append(npi)
+                            seen.add(n)
+
+                finally:
+                    renpy.display.predict.statement = old_statement
 
             except Exception:
                 if renpy.config.debug_prediction:
@@ -1020,15 +1062,39 @@ class Context(renpy.object.Object):
             self.call_location_stack.append("unknown location")
             self.dynamic_stack.append({})
 
+
 class RestartContext(BaseException):
     """
     Restarts the current context.
     """
 
+
 class RestartTopContext(BaseException):
     """
     Restarts the current context.
     """
+
+
+class ResetAllContexts(BaseException):
+    """
+    This exception is raised by reset_all_contexts. It unwinds any nested contexts, so
+    they can clean up after themselves, before the top context performs the reset.
+    """
+
+    def __init__(self, label: "renpy.ast.NodeName"):
+        super().__init__()
+        self.label: renpy.ast.NodeName = label
+
+    def perform_reset(self):
+        while renpy.game.contexts:
+            c = renpy.game.contexts.pop()
+            c.pop_all_dynamic()
+
+        c = Context(True)
+        c.goto_label(self.label)
+
+        renpy.game.contexts.append(c)
+
 
 def run_context(top):
     """
@@ -1056,11 +1122,23 @@ def run_context(top):
                 return rv
 
             except renpy.rollback.RollbackException as e:
-                e.perform_rollback()
+                # The top context and replays have rollback logs, other contexts leave it to them.
+                if context.rollback:
+                    e.perform_rollback()
+                else:
+                    context.pop_all_dynamic()
+                    raise
 
             except renpy.rollback.UnfreezeException as e:
                 if top:
                     e.perform_unfreeze()
+                else:
+                    context.pop_all_dynamic()
+                    raise
+
+            except ResetAllContexts as e:
+                if top:
+                    e.perform_reset()
                 else:
                     context.pop_all_dynamic()
                     raise
@@ -1073,6 +1151,7 @@ def run_context(top):
                 continue
             else:
                 context.pop_all_dynamic()
+                raise
 
         except Exception:
             context.pop_all_dynamic()
@@ -1108,12 +1187,4 @@ def reset_all_contexts():
             "The renpy.reset_all_contexts function can only be called as the last thing in a python statement."
         )
 
-    while renpy.game.contexts:
-        c = renpy.game.contexts.pop()
-        c.pop_all_dynamic()
-
-    c = Context(True)
-    c.goto_label(old.next_node.name)
-
-    renpy.game.contexts.append(c)
-    raise RestartTopContext()
+    raise ResetAllContexts(old.next_node.name)

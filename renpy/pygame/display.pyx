@@ -1,5 +1,5 @@
+# Copyright 2014-2026 Tom Rothamel <pytom@bishoujo.us>
 # Copyright 2014 Patrick Dawson <pat@dw.is>
-# Copyright 2014 Tom Rothamel <tom@rothamel.us>
 #
 # This software is provided 'as-is', without any express or implied
 # warranty.  In no event will the authors be held liable for any damages
@@ -17,18 +17,24 @@
 #    misrepresented as being the original software.
 # 3. This notice may not be removed or altered from any source distribution.
 
-from sdl2 cimport *
-from renpy.pygame.surface cimport *
-from renpy.pygame.rect cimport to_sdl_rect
+from .sdl cimport *
+from .sdl3_gfx cimport *
+from .surface cimport *
+from .rect cimport to_sdl_rect
 
+from libc.stdint cimport uintptr_t
 from libc.stdlib cimport calloc, free
-from renpy.pygame import register_init, register_quit
-from renpy.pygame.locals import SRCALPHA, GL_SWAP_CONTROL
-from renpy.pygame.error import error
-import renpy.pygame
+from .error import error
+
+cdef extern from "SDL3/SDL_main.h":
+    pass
 
 import warnings
 import os
+
+# Pick a value for GL_SWAP_CONTROL that is unlikely to conflict with
+# future SDL values.
+GL_SWAP_CONTROL = -1
 
 
 # Altered for ShinkiEMU: SDL owns a hidden GL context, Host owns the window.
@@ -38,6 +44,7 @@ def _shinki_embedded():
 def _shinki_window(kind, flags=0, text="", width=0, height=0, x=0, y=0):
     import shinki_renpy_bridge
     return shinki_renpy_bridge.window(kind, flags, text, width, height, x, y)
+
 # True if we are on ios.
 ios = ("PYGAME_IOS" in os.environ)
 
@@ -59,6 +66,15 @@ def hint(hint, value, priority=1):
         value = value.encode("utf-8")
 
     SDL_SetHintWithPriority(hint, value, priority)
+
+
+def set_windows_dpi_awareness(high_pixel_density):
+    if "SDL_WINDOWS_DPI_AWARENESS" in os.environ:
+        return
+
+    value = "permonitorv2" if high_pixel_density else "unaware"
+    hint("SDL_WINDOWS_DPI_AWARENESS", value, SDL_HINT_NORMAL)
+
 
 def _get_hint(hint, default):
     hint = str(hint)
@@ -82,7 +98,7 @@ def sdl_main_init():
 
     SDL_SetMainReady()
 
-    if SDL_Init(0):
+    if not SDL_Init(0):
         raise error()
 
     main_done = True
@@ -90,7 +106,6 @@ def sdl_main_init():
 # True if init has been called without quit being called.
 init_done = False
 
-@register_init
 def init():
 
     if init_done:
@@ -98,17 +113,17 @@ def init():
 
     sdl_main_init()
 
-    if SDL_InitSubSystem(SDL_INIT_VIDEO):
+    if not SDL_InitSubSystem(SDL_INIT_VIDEO):
         raise error()
 
-    renpy.pygame.event.init()
+    from . import event
+    event.init()
 
     global init_done
     init_done = True
 
 
 
-@register_quit
 def quit(): # @ReservedAssignment
 
     global init_done
@@ -138,13 +153,12 @@ except ImportError:
 
 cdef class Window:
     def __init__(self, title, resolution=(0, 0), flags=0, depth=0, pos=(SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED), Surface shape=None):
-        cdef SDL_WindowShapeMode shape_mode
 
         if not isinstance(title, bytes):
             title = title.encode("utf-8")
         if _shinki_embedded():
             _shinki_window(1, text=title.decode("utf-8"))
-            _shinki_window(2, 1 if flags & SDL_WINDOW_FULLSCREEN_DESKTOP else 0)
+            _shinki_window(2, 1 if flags & SDL_WINDOW_FULLSCREEN else 0)
             if resolution[0] and resolution[1]:
                 _shinki_window(6, width=resolution[0], height=resolution[1])
             if pos != (SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED):
@@ -182,43 +196,28 @@ cdef class Window:
 
             flags |= SDL_WINDOW_HIDDEN
             if _shinki_embedded():
-                flags &= ~(SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_SHOWN)
+                flags &= ~(SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)
                 pos = (SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED)
                 if not resolution[0] or not resolution[1]:
                     import shinki_renpy_bridge
                     resolution = shinki_renpy_bridge.initial_size()
 
             if shape is not None:
+                flags |= SDL_WINDOW_TRANSPARENT
 
-                shape_mode.mode = ShapeModeDefault
+            self.window = SDL_CreateWindow(
+                title,
+                resolution[0], resolution[1], flags | gl_flag)
 
-                self.window = SDL_CreateShapedWindow(
-                    title,
-                    pos[0], pos[1],
-                    resolution[0], resolution[1], flags | gl_flag)
+            if not self.window:
+                raise error()
 
-                if not self.window:
-                    raise error()
+            if shape is not None:
+                SDL_SetWindowShape(self.window, shape.sdl_surface)
 
-                SDL_SetWindowShape(self.window, shape.surface, &shape_mode)
-
-            else:
-
-                self.window = SDL_CreateWindow(
-                    title,
-                    pos[0], pos[1],
-                    resolution[0], resolution[1], flags | gl_flag)
-
-                if not self.window:
-                    raise error()
 
             if pos != (SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED):
                 SDL_SetWindowPosition(self.window, pos[0], pos[1])
-
-            # Shinki owns presentation. Keep the native GL backing window hidden
-            # from its first creation; never show it and hide it afterwards.
-            if not int(_get_hint("renpy.pygame_shinki_EMBEDDED", "0")):
-                SDL_ShowWindow(self.window)
 
         if not self.window:
             raise error()
@@ -241,7 +240,7 @@ cdef class Window:
                     # Try setting the swap interval - first positive, then negated
                     # to deal with the case where the negative interval isn't
                     # supported. Then give up and carry on.
-                    if SDL_GL_SetSwapInterval(default_swap_control):
+                    if not SDL_GL_SetSwapInterval(default_swap_control):
                         if default_swap_control < 0:
                             SDL_GL_SetSwapInterval(-default_swap_control)
 
@@ -250,6 +249,9 @@ cdef class Window:
         except:
             self.destroy()
             raise
+
+        if not _shinki_embedded():
+            SDL_ShowWindow(self.window)
 
     def create_surface(self):
         """
@@ -264,7 +266,7 @@ cdef class Window:
             # For now, make this the size of the window so get_size() works.
             # TODO: Make this a bit less wasteful of memory, even if it means
             # we lie about the actual size of the pixel array.
-            self.surface = Surface((w, h), SRCALPHA, 32)
+            self.surface = Surface((w, h), 0, 32)
 
         else:
 
@@ -272,10 +274,10 @@ cdef class Window:
 
             # If the surface is 32-bit, we can use it directly. Otherwise,
             # we need to create a 32-bit proxy surface.
-            if self.window_surface.format.BitsPerPixel == 32:
+            if self.window_surface.format == SDL_PIXELFORMAT_RGBA32:
 
                 self.surface = Surface(())
-                self.surface.surface = self.window_surface
+                self.surface.sdl_surface = self.window_surface
                 self.surface.owns_surface = False
                 self.surface.window_surface = True
 
@@ -285,13 +287,25 @@ cdef class Window:
         self.surface.get_window_flags = self.get_window_flags
 
 
+    def __reduce__(self):
+        """
+        Pickles a window as a reference to the main window, so that an event
+        whose `window` attribute is a window can be saved. Unpickling gives the
+        main window that exists at that time, or None if there is none.
+        """
+
+        return (get_window, ())
+
+
     def destroy(self):
         """
         This should be called before the window is deleted.
         """
 
         if self.gl_context != NULL:
-            SDL_GL_DeleteContext(self.gl_context)
+            SDL_GL_DestroyContext(self.gl_context)
+
+            self.gl_context = NULL
 
         if self.surface:
 
@@ -302,7 +316,11 @@ cdef class Window:
             # Necessary to collect the GL surface, doesn't hurt the window surface.
             self.surface = None
 
-        SDL_DestroyWindow(self.window)
+        # Cleared so that SDL never ends up with a dangling pointer.
+        if self.window != NULL:
+            SDL_DestroyWindow(self.window)
+
+            self.window = NULL
 
     def resize(self, size, opengl=False, fullscreen=None, maximized=None):
         """
@@ -314,7 +332,7 @@ cdef class Window:
         flags = SDL_GetWindowFlags(self.window)
 
         if fullscreen is None:
-            fullscreen = flags & SDL_WINDOW_FULLSCREEN_DESKTOP
+            fullscreen = flags & SDL_WINDOW_FULLSCREEN
 
         if maximized is None:
             maximized = flags & SDL_WINDOW_MAXIMIZED
@@ -337,7 +355,7 @@ cdef class Window:
         self.surface.get_window_flags = None
 
         if self.gl_context and not opengl:
-            SDL_GL_DeleteContext(self.gl_context)
+            SDL_GL_DestroyContext(self.gl_context)
             self.gl_context = NULL
 
         cdef int cur_width = 0
@@ -348,7 +366,7 @@ cdef class Window:
                 SDL_RestoreWindow(self.window)
 
             if fullscreen:
-                if SDL_SetWindowFullscreen(self.window, SDL_WINDOW_FULLSCREEN_DESKTOP):
+                if not SDL_SetWindowFullscreen(self.window, 1):
                     fullscreen = False
 
             if not fullscreen:
@@ -381,12 +399,41 @@ cdef class Window:
 
     def recreate_gl_context(self, always=False):
         """
-        Check to see if the GL context was lost, and re-create it if it was.
+        Makes a GL context current on this window. Callers must treat all GL state as unknown
+        afterwards. Returns True if the context is a different one from before, so GL objects
+        created in the old context are gone and their names may be reused, or False if this
+        window's existing context was made current again, keeping its objects.
+
+        Uses the context already current on this window if there is one (on Android, SDL replaces
+        a context it couldn't restore on resume with a new current one), then this window's own
+        context, and otherwise creates a new one. A context current on another window is never
+        adopted.
+
+        If `always` is true, this window's context is destroyed and a new one created, for when
+        the context may be broken without SDL reporting it (on Windows, after the window is
+        restored from being minimized).
         """
 
-        if not always:
-            if <unsigned long> SDL_GL_GetCurrentContext():
-                return False
+        cdef SDL_GLContext current = SDL_GL_GetCurrentContext()
+
+        if always:
+
+            if self.gl_context != NULL:
+                SDL_GL_DestroyContext(self.gl_context)
+                self.gl_context = NULL
+
+        elif current != NULL and SDL_GL_GetCurrentWindow() == self.window:
+
+            # Use the context current on this window: ours, or one SDL created.
+            if SDL_GL_MakeCurrent(self.window, current):
+                replaced = current != self.gl_context
+                self.gl_context = current
+                return replaced
+
+        elif self.gl_context != NULL and SDL_GL_MakeCurrent(self.window, self.gl_context):
+
+            # No context was current on this window, but ours could be made current.
+            return False
 
         self.gl_context = SDL_GL_CreateContext(self.window)
 
@@ -400,14 +447,14 @@ cdef class Window:
     def get_window_flags(self):
         rv = SDL_GetWindowFlags(self.window)
         if _shinki_embedded():
-            rv &= ~(SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED)
+            rv &= ~(SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)
             state = _shinki_window(10)
             if state[0] == 0:
                 if state[1] & 8 and state[2]:
-                    rv |= SDL_WINDOW_FULLSCREEN_DESKTOP
+                    rv |= SDL_WINDOW_FULLSCREEN
                 if state[1] & 16:
-                    rv &= ~(SDL_WINDOW_HIDDEN | SDL_WINDOW_SHOWN)
-                    rv |= SDL_WINDOW_SHOWN if state[7] else SDL_WINDOW_HIDDEN
+                    rv &= ~(SDL_WINDOW_HIDDEN)
+                    rv |= 0 if state[7] else SDL_WINDOW_HIDDEN
                 if state[1] & 32:
                     rv &= ~SDL_WINDOW_MINIMIZED
                     if state[8]:
@@ -415,14 +462,14 @@ cdef class Window:
 
 
         if self.gl_context:
-            rv |= SDL_WINDOW_OPENGL
+            rv = rv | SDL_WINDOW_OPENGL
         else:
-            rv &= ~SDL_WINDOW_OPENGL
+            rv = rv & ~SDL_WINDOW_OPENGL
 
         return rv
 
     def proxy_window_surface(self):
-        SDL_UpperBlit(self.surface.surface, NULL, self.window_surface, NULL)
+        SDL_BlitSurface(self.surface.sdl_surface, NULL, self.window_surface, NULL)
 
     def flip(self):
         cdef const char *err
@@ -434,7 +481,7 @@ cdef class Window:
 
         if self.gl_context != NULL:
             with nogil:
-                SDL_ClearError();
+                SDL_ClearError()
 
                 SDL_GL_SwapWindow(self.window)
 
@@ -445,7 +492,7 @@ cdef class Window:
 
         else:
 
-            if self.surface.surface != self.window_surface:
+            if self.surface.sdl_surface != self.window_surface:
                 self.proxy_window_surface()
 
             with nogil:
@@ -467,7 +514,7 @@ cdef class Window:
             self.flip()
             return
 
-        if self.surface.surface != self.window_surface:
+        if self.surface.sdl_surface != self.window_surface:
             self.proxy_window_surface()
 
         if not isinstance(rectangles, list):
@@ -503,6 +550,25 @@ cdef class Window:
         else:
             return True
 
+    def get_refresh_rate(self):
+        """
+        Returns the refresh rate of the display the window is on, or 0.0 if
+        it is unknown.
+        """
+
+        cdef SDL_DisplayID display_id
+        cdef const SDL_DisplayMode *dm
+
+        display_id = SDL_GetDisplayForWindow(self.window)
+        if not display_id:
+            return 0.0
+
+        dm = SDL_GetCurrentDisplayMode(display_id)
+        if dm == NULL:
+            return 0.0
+
+        return dm.refresh_rate
+
     def iconify(self):
         if _shinki_embedded():
             return _shinki_window(9, 1)[0] == 0
@@ -515,53 +581,12 @@ cdef class Window:
             if state[0] != 0 or not state[1] & 8:
                 return False
             return _shinki_window(2, 0 if state[2] else 1)[0] == 0
-        if SDL_GetWindowFlags(self.window) & (SDL_WINDOW_FULLSCREEN_DESKTOP):
-            if SDL_SetWindowFullscreen(self.window, 0):
+        if SDL_GetWindowFlags(self.window) & (SDL_WINDOW_FULLSCREEN):
+            if not SDL_SetWindowFullscreen(self.window, 0):
                 raise error()
         else:
-            if SDL_SetWindowFullscreen(self.window, SDL_WINDOW_FULLSCREEN_DESKTOP):
+            if not SDL_SetWindowFullscreen(self.window, SDL_WINDOW_FULLSCREEN):
                 raise error()
-
-        return True
-
-    def set_gamma(self, red, green=None, blue=None):
-        if _shinki_embedded():
-            import shinki_renpy_bridge
-            return shinki_renpy_bridge.unsupported("gamma")
-        if green is None:
-            green = red
-        if blue is None:
-            blue = red
-
-        cdef Uint16 red_gamma[256]
-        cdef Uint16 green_gamma[256]
-        cdef Uint16 blue_gamma[256]
-
-        SDL_CalculateGammaRamp(red, red_gamma)
-        SDL_CalculateGammaRamp(green, green_gamma)
-        SDL_CalculateGammaRamp(blue, blue_gamma)
-
-        if SDL_SetWindowGammaRamp(self.window, red_gamma, green_gamma, blue_gamma):
-            return False
-
-        return True
-
-    def set_gamma_ramp(self, red, green, blue):
-        if _shinki_embedded():
-            import shinki_renpy_bridge
-            return shinki_renpy_bridge.unsupported("gamma ramp")
-
-        cdef Uint16 red_gamma[256]
-        cdef Uint16 green_gamma[256]
-        cdef Uint16 blue_gamma[256]
-
-        for i in range(256):
-            red_gamma[i] = red[i]
-            green_gamma[i] = green[i]
-            blue_gamma[i] = blue[i]
-
-        if SDL_SetWindowGammaRamp(self.window, red_gamma, green_gamma, blue_gamma):
-            return False
 
         return True
 
@@ -569,7 +594,7 @@ cdef class Window:
         if _shinki_embedded():
             import shinki_renpy_bridge
             shinki_renpy_bridge.unsupported("window icon")
-        SDL_SetWindowIcon(self.window, surface.surface)
+        SDL_SetWindowIcon(self.window, surface.sdl_surface)
 
     def set_caption(self, title):
 
@@ -584,9 +609,14 @@ cdef class Window:
     def get_drawable_size(self):
         cdef int w, h
 
-        SDL_GL_GetDrawableSize(self.window, &w, &h)
+        SDL_GetWindowSizeInPixels(self.window, &w, &h)
         return w, h
 
+    def get_window_display_scale(self):
+        return SDL_GetWindowDisplayScale(self.window)
+
+    def get_window_pixel_density(self):
+        return SDL_GetWindowPixelDensity(self.window)
 
     def get_size(self):
         cdef int w, h
@@ -621,7 +651,7 @@ cdef class Window:
         """
 
         import ctypes
-        return ctypes.c_void_p(<unsigned long> self.window)
+        return ctypes.c_void_p(<uintptr_t> self.window)
 
     def get_position(self):
         cdef int x, y
@@ -645,7 +675,7 @@ cdef class Window:
 default_icon = None
 
 # The title that's used for new windows.
-default_title = "pygame window"
+default_title = "renpy.pygame window"
 
 # The default gl_swap_control
 default_swap_control = 1
@@ -653,16 +683,19 @@ default_swap_control = 1
 def set_mode(resolution=(0, 0), flags=0, depth=0, pos=(SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED)):
     global main_window
 
-    RESIZE_FLAGS = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP
+    RESIZE_FLAGS = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN
 
     if main_window:
 
         if (flags & ~RESIZE_FLAGS) == (main_window.create_flags & ~RESIZE_FLAGS):
-            main_window.resize(resolution, flags & SDL_WINDOW_OPENGL, flags & SDL_WINDOW_FULLSCREEN_DESKTOP)
+            main_window.resize(resolution, flags & SDL_WINDOW_OPENGL, flags & SDL_WINDOW_FULLSCREEN)
             return main_window.surface
 
         else:
             main_window.destroy()
+
+            # Don't leave a destroyed window behind.
+            main_window = None
 
     main_window = Window(default_title, resolution, flags, depth, pos=pos)
 
@@ -715,18 +748,35 @@ def get_driver():
 class Info(object):
 
     def __init__(self):
-        cdef SDL_DisplayMode dm
-        cdef SDL_PixelFormat *format
+        cdef const SDL_DisplayMode *dm
+        cdef const SDL_PixelFormatDetails *format
+        cdef SDL_DisplayID *display_ids
+        cdef int num_displays = 0
+        cdef SDL_DisplayID display_id = 0
 
-        if SDL_GetCurrentDisplayMode(0, &dm):
+        display_ids = SDL_GetDisplays(&num_displays)
+
+        if display_ids == NULL:
             raise error()
 
-        format = SDL_AllocFormat(dm.format)
+        if num_displays > 0:
+            display_id = display_ids[0]
+
+        SDL_free(display_ids)
+
+        if display_id == 0:
+            raise error("No displays are available.")
+
+        dm = SDL_GetCurrentDisplayMode(display_id)
+        if dm == NULL:
+            raise error()
+
+        format = SDL_GetPixelFormatDetails(dm.format)
         if format == NULL:
             raise error()
 
-        self.bitsize = format.BitsPerPixel
-        self.bytesize = format.BytesPerPixel
+        self.bitsize = format.bits_per_pixel
+        self.bytesize = format.bytes_per_pixel
 
         self.masks = (
             format.Rmask,
@@ -743,13 +793,11 @@ class Info(object):
             )
 
         self.losses = (
-            format.Rloss,
-            format.Gloss,
-            format.Bloss,
-            format.Aloss,
+            8 - format.Rbits,
+            8 - format.Gbits,
+            8 - format.Bbits,
+            8 - format.Abits,
             )
-
-        SDL_FreeFormat(format)
 
         if main_window:
             self.current_w, self.current_h = main_window.surface.get_size()
@@ -783,51 +831,79 @@ def get_wm_info():
 
     return {}
 
+def get_display_bounds():
+    """
+    For each active display, returns a tuple (x, y, w, h) the position and size
+    of the display.
+    """
+
+    cdef int num_displays, i
+    cdef SDL_Rect rect
+    cdef SDL_DisplayID *display_ids = SDL_GetDisplays(&num_displays)
+
+    if display_ids == NULL:
+        raise error()
+
+    rv = [ ]
+
+    try:
+        for i in range(num_displays):
+            if SDL_GetDisplayBounds(display_ids[i], &rect):
+                rv.append( (rect.x, rect.y, rect.w, rect.h) )
+            else:
+                raise error()
+    finally:
+        SDL_free(display_ids)
+
+    return tuple(rv)
+
+def get_usable_display_bounds():
+    """
+    For each active display, returns a tuple (x, y, w, h) the position and size
+    of the usable display area (i.e., minus task bars, etc).
+    """
+
+    cdef int num_displays, i
+    cdef SDL_Rect rect
+    cdef SDL_DisplayID *display_ids = SDL_GetDisplays(&num_displays)
+
+    if display_ids == NULL:
+        raise error()
+
+    rv = [ ]
+
+    try:
+        for i in range(num_displays):
+            if SDL_GetDisplayUsableBounds(display_ids[i], &rect):
+                rv.append( (rect.x, rect.y, rect.w, rect.h) )
+            else:
+                raise error()
+    finally:
+        SDL_free(display_ids)
+
+    return tuple(rv)
+
 
 def get_num_video_displays():
     """
     Returns the number of video displays connected to the system.
     """
 
-    rv = SDL_GetNumVideoDisplays()
+    cdef int num_displays = 1
+    cdef SDL_DisplayID *display_ids = SDL_GetDisplays(&num_displays)
 
-    if rv < 0:
-        raise error()
+    SDL_free(display_ids)
 
-    return rv
+    return num_displays
 
 
-def list_modes(depth=0, flags=0, display=0):
+def gl_has_current_context():
     """
-    Returns a list of possible display modes for the display `display`.
-
-    `depth` and `flags` are ignored.
-    """
-
-    cdef int num_modes, i
-    cdef SDL_DisplayMode mode
-
-    rv = [ ]
-
-    num_modes = SDL_GetNumDisplayModes(display)
-    if num_modes < 0:
-        raise error()
-
-    for 0 <= i < num_modes:
-        if SDL_GetDisplayMode(display, i, &mode) == 0:
-            t = (mode.w, mode.h)
-            if t not in rv:
-                rv.append(t)
-
-    return rv
-
-
-def mode_ok(size, flags=0, depth=0):
-    """
-    Returns true if size is in the result of list_modes().
+    Returns True if an OpenGL context is current on the calling thread. On Android, SDL releases the
+    context while the app is paused, and creating one then blocks until the app resumes.
     """
 
-    return tuple(size) in list_modes()
+    return SDL_GL_GetCurrentContext() != NULL
 
 def gl_reset_attributes():
     SDL_GL_ResetAttributes()
@@ -843,32 +919,35 @@ def gl_set_attribute(flag, value):
         # Try setting the swap interval - first positive, then negated
         # to deal with the case where the negative interval isn't
         # supported. Then give up and carry on.
-        if SDL_GL_SetSwapInterval(value):
+        if not SDL_GL_SetSwapInterval(value):
             SDL_GL_SetSwapInterval(-value)
 
         default_swap_control = value
         return
 
-    if SDL_GL_SetAttribute(flag, value):
+    if not SDL_GL_SetAttribute(flag, value):
         raise error()
 
 def gl_get_attribute(flag):
     cdef int rv
 
     if flag == GL_SWAP_CONTROL:
-        return SDL_GL_GetSwapInterval()
+        if not SDL_GL_GetSwapInterval(&rv):
+            raise error()
 
-    if SDL_GL_GetAttribute(flag, &rv):
+        return rv
+
+    if not SDL_GL_GetAttribute(flag, &rv):
         raise error()
 
     return rv
 
 def gl_load_library(path):
     if path is None:
-        if SDL_GL_LoadLibrary(NULL):
+        if not SDL_GL_LoadLibrary(NULL):
             raise error()
     else:
-        if SDL_GL_LoadLibrary(path):
+        if not SDL_GL_LoadLibrary(path):
             raise error()
 
 def gl_unload_library():
@@ -878,6 +957,11 @@ def get_active():
     if main_window:
         return main_window.get_active()
     return False
+
+def get_refresh_rate():
+    if main_window:
+        return main_window.get_refresh_rate()
+    return 0.0
 
 def iconify():
     if main_window:
@@ -925,6 +1009,20 @@ def get_drawable_size():
         return main_window.get_drawable_size()
     return None
 
+def get_display_content_scale():
+    scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay())
+    return scale if scale > 0.0 else 1.0
+
+def get_window_display_scale():
+    if main_window:
+        return main_window.get_window_display_scale()
+    return None
+
+def get_window_pixel_density():
+    if main_window:
+        return main_window.get_window_pixel_density()
+    return None
+
 def get_size():
     if main_window:
         return main_window.get_size()
@@ -941,19 +1039,6 @@ def set_position(pos):
     return False
 
 
-def get_num_video_displays():
-    rv = SDL_GetNumVideoDisplays()
-    if rv < 0:
-        raise error()
-
-    return rv
-
-def get_display_bounds(index):
-    cdef SDL_Rect rect
-    rv = SDL_GetDisplayBounds(index, &rect)
-
-    return (rect.x, rect.y, rect.w, rect.h)
-
 def set_screensaver(state):
     """
     Sets the screenslaver to `state`.
@@ -968,8 +1053,10 @@ def set_screensaver(state):
     else:
         SDL_DisableScreenSaver()
 
+
 def get_platform():
     return SDL_GetPlatform().decode("utf-8")
+
 
 cdef api SDL_Window *PyWindow_AsWindow(window):
     """

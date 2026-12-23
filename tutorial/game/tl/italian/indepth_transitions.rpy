@@ -1006,4 +1006,3 @@ translate italian strings:
     # game/indepth_transitions.rpy:87
     old "How about something else?"
     new "Che ne dici di qualcos'altro?"
-

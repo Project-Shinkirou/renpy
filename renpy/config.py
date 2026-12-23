@@ -99,6 +99,15 @@ image_cache_size = None
 # The size of the image cache, in megabytes.
 image_cache_size_mb = 400
 
+# The number of threads to use for parallel image decoding during preloading.
+# Set to 0 for automatic (based on CPU count, capped as below and always leaving
+# at least 2 free) or 1 to disable parallel decoding.
+preload_threads = 0
+
+# The maximum number of threads to use for preloading when the above is
+# set to automatic.
+preload_thread_autocap = 4
+
 # The number of statements we will analyze when doing predictive
 # loading. Please note that this is a total number of statements in a
 # BFS along all paths, rather than the depth along any particular
@@ -117,7 +126,7 @@ fast_skipping = False
 
 # Are we currently skipping? If so, how fast?
 # May be "slow", "fast", or None.
-skipping = None
+skipping: str | None = None
 
 # The delay while we are skipping say statements.
 skip_delay = 5
@@ -358,6 +367,9 @@ missing_image_callback = None
 say_menu_text_filter = None
 say_menu_text_filters = []
 
+# Should menu text be filtered by say_menu_text_filter and say_menu_text_filters?
+use_menu_text_filter = True
+
 # Used to replace one label with another.
 label_overrides = {}
 
@@ -439,12 +451,14 @@ imagemap_cache = True
 # Callbacks that are called in order to predict images.
 predict_callbacks = []
 
-# Callbacks that are called on expensive idle_frame one per tick
-# to predict screens or other hard stuff.
+# No longer used.
 expensive_predict_callbacks = []
 
 # Should screens be predicted?
 predict_screens = True
+
+# Should shaders be predicted?
+predict_shaders = True
 
 # Should we use the new choice screen format?
 choice_screen_chosen = True
@@ -512,6 +526,9 @@ python_callbacks = []
 # If true, we dump information about a save upon save.
 save_dump = False
 
+# Same as save_dump, but only triggers when the save fails.
+failed_save_dump = True
+
 # Can we resize a gl window?
 gl_resize = True
 
@@ -550,14 +567,14 @@ autoreload_blacklist = [".rpyc", ".rpymc", ".rpyb", ".pyc", ".pyo"]
 # A list of python modules that should be reloaded when appropriate.
 reload_modules = []
 
-# The layer dialogue is shown on.
-say_layer = "screens"
+# The layer dialogue is shown on, or None to use the screen's layer.
+say_layer: str | None = None
 
-# The layer the choice screen is shown on.
-choice_layer = "screens"
+# The layer the choice screen is shown on, or None to use the screen's layer.
+choice_layer: str | None = None
 
-# The layer the choice screen is shown on, when passed (nvl=True).
-nvl_choice_layer = "screens"
+# The layer the NVL choice screen is shown on, or None to use the screen's layer.
+nvl_choice_layer: str | None = None
 
 # If true, we will not use the .report_traceback method to produced
 # prettier tracebacks.
@@ -705,7 +722,7 @@ always_shown_screens = []
 # A map from tag to the default layer that tag should be displayed on.
 tag_layer = {}
 
-# The default layer for tags not in in tag_layer.
+# The default layer for tags not in tag_layer.
 default_tag_layer = "master"
 
 # A map from tag to the default transform that's used for that tag.
@@ -784,7 +801,7 @@ enable_language_autodetect = False
 locale_to_language_function = None
 
 # The table used by the default locale_to_language_function.
-locale_to_language_map: dict[str, str] = { }
+locale_to_language_map: dict[str, str] = {}
 
 # Should we pass the full argument list to the say screen?
 old_say_args = False
@@ -1059,6 +1076,9 @@ context_copy_remove_screens = ["notify"]
 # An exception handling callback.
 exception_handler: Callable[[renpy.error.TracebackException], bool] | None = None
 
+# If True, the exception screen offers the Ignore button for exceptions that occur during the init phase.
+init_exception_ignore: bool = False
+
 # A label to jump to if return fails.
 return_not_found_label = None
 
@@ -1135,7 +1155,6 @@ gl_set_attributes = None
 
 # The blacklist of controllers with known problems.
 controller_blocklist = [
-    "030000007e0500000920",  # Nintendo Pro Controller (needs init to work.)
     "030000006d0400000000",  # Razer Xbox 360 Controller (#4622)
 ]
 
@@ -1167,6 +1186,17 @@ log_gl_extensions = False
 
 # Should GL shaders be logged to log.txt
 log_gl_shaders = False
+
+# Should GL shader program binaries be cached?
+gl_program_cache = False
+
+# The GLSL dialect shader parts are written in when they don't pass glsl to
+# renpy.register_shader. 300 selects GLSL ES 3.00 and 100 selects GLSL ES
+# 1.00. Games declaring compatibility with 8.5 or earlier get 100. When this
+# is 300, a part that doesn't pass glsl but uses a construct only found in
+# GLSL ES 1.00 (such as attribute, varying, or gl_FragColor) is treated as
+# being written in GLSL ES 1.00.
+glsl_version = 300
 
 # OpenGL Blend Funcs
 gl_blend_func = {}
@@ -1237,11 +1267,17 @@ tts_front_to_back = True
 # Should tts invocations be queued (default) or cancel each other out (legacy)?
 tts_queue = True
 
+# Should images without explicit alt text be announced with their tag and attribute names?
+auto_image_alt = False
+
+# Should screen reader voicing be automatically enabled if an active screen reader is detected?
+auto_screenreader_voicing = True
+
 # Should live2d loading be logged to log.txt
 log_live2d_loading = False
 
 # Should Ren'Py debug prediction?
-debug_prediction = False
+debug_prediction = "RENPY_DEBUG_PREDICTION" in os.environ
 
 # Should mouse events that cause a window to gain focus be passed through.
 mouse_focus_clickthrough = False
@@ -1278,7 +1314,7 @@ call_screen_roll_forward = False
 
 # A function that's called with ("", interact=False) when no window is
 # displayed during a choice menu.
-choice_empty_window = None
+choice_empty_window: Callable[..., Any] | None = None
 
 # The encoding that's used by renpy.open_file by default. False
 # means to use binary mode.
@@ -1408,7 +1444,7 @@ at_transform_compare_full_context = False
 # A list of callbacks when the display starts.
 display_start_callbacks = []
 
-# If not None, the size of the sound buffer, in bytes.
+# If not None, the requested size of the audio device buffer, in sample frames.
 sound_buffer_size = None
 
 # If True, the default volumes are considered to be quadratic.
@@ -1580,12 +1616,18 @@ mesh_pad_compat: bool = False
 Should mesh pad work the way it did before 8.4? (That is, it shifts things to the right/down by pad_left/pad_top.)
 """
 
-mesh_oversample: float = 1.0
+blur_virtual_pixels: bool = True
+"""
+If True, the blur transform property is measured in virtual pixels, so it keeps its strength relative to the game when
+the window is resized. If False, it's measured in drawable pixels, as it was in Ren'Py 8.5 and earlier.
+"""
+
+mesh_oversample: float = 8.0
 """
 Determines how much mesh textures can be oversampled by. This, in turn, controls the maximum amount a mesh can be scaled up by before it introduces additional blurriness.
 """
 
-emscripten_preload_timeout: float|None = 5.0
+emscripten_preload_timeout: float | None = 5.0
 """
 After this many second without being able to preload, the emscripten port will cause a preload even if doing
 so might cause a framerate stutter.
@@ -1617,6 +1659,12 @@ If True, Ren'Py will attempt to enable vsync when creating the OpenGL context. I
 This is mostly intended to be set by renpy.test to disable vsync during tests.
 """
 
+persist_after_tests: bool = False
+"""
+If False, Ren'Py quits once the tests run by the test command finish. If True, the game keeps running and accepts
+player input. The --persist and --nopersist options of the test command override this.
+"""
+
 tracesave_screenshot: bool = True
 """
 If True, trace saves will include a screenshot of the game at the time of the save.
@@ -1628,12 +1676,12 @@ If True, the xmaximum and ymaximum properties can increase the space offered of 
 is offered by its container.
 """
 
-extend_like_characters: set[str] = { "extend" }
+extend_like_characters: set[str] = {"extend"}
 """
 A set of character names that will be treated like the "extend" character for the purpose of dialogue export.
 """
 
-tlid_only_considers_say: bool = False
+tlid_only_considers_say: bool = True
 """
 If True, only say statements will be assigned translation ids.
 """
@@ -1641,6 +1689,92 @@ If True, only say statements will be assigned translation ids.
 safe_text: bool = False
 """
 If True, invalid text is displayed. If False, it's ignored.
+"""
+
+live2d_old_beziers: bool = False
+"""
+If True, live2d will use the old Bezier curve behavior, which usees easing. If False, the Cardano interpretation
+of beziers is used.
+"""
+
+live2d_pose: bool = True
+"""
+If True, Live2D displayables use the pose file of their model, unless the `pose` parameter says otherwise. If False,
+pose files are ignored by default.
+"""
+
+live2d_mask_clipping: bool = True
+"""
+If True, the textures Live2D uses for clipping masks are cropped to the bounds of the mask's geometry, which uses less
+memory. If False, each mask texture covers the model's whole canvas.
+"""
+
+special_directory_map: dict[str, list[str]] = {"images": ["images"], "audio": ["audio"], "fonts": ["fonts"]}
+"""
+This maps the special directory names ('images', 'audio', 'fonts') to a list of directories that will
+be searched for that kind of file.
+"""
+
+audio_directories: list[str] = ["audio"]
+"""
+A list of directories used to populate the audio namespace. These are also searched when loading an audio file by
+name, after the directories in special_directory_map.
+"""
+
+image_directories: list[str] = ["images"]
+"""
+A list of directories used to define images automatically. These are also searched when loading an image file by
+name, after the directories in special_directory_map.
+"""
+
+add_to_special_directories: bool = True
+"""
+If True, audio_directories and image_directories are searched when loading a file by name. If False, only the
+directories in special_directory_map are searched.
+"""
+
+font_size_adjust: dict[str, float | Callable[[str, float], float]] = {}
+"""
+A map from font name to a multiplier or function that's used to adjust the size of a font.
+"""
+
+font_memory_buffer_size: int = 2 * 1024 * 1024
+"""
+Fonts smaller than this many bytes are loaded into memory by the harfbuzz shaper. Larger fonts are read from
+disk as needed.
+"""
+
+scene_uses_tag_layer: bool = True
+"""
+If True, the scene statement will use the tag layer if a tag is known.
+"""
+
+renamed_files: dict[str, str] = {
+    "dejavusans.ttf": "dejavusans.woff2",
+    "dejavusans-bold.ttf": "dejavusans-bold.woff2",
+    "twemojicolrv0.ttf": "twemojicolrv0.woff2",
+    "_opendyslexic3-regular.ttf": "_opendyslexic3-regular.woff2",
+}
+"""
+A map from file names to new file names. This is used to handle files that have been renamed. The keys must be
+lower-case.
+"""
+
+windows_high_pixel_density: bool = bool(int(os.environ.get("RENPY_WINDOWS_HIGH_PIXEL_DENSITY", "1")))
+"""
+If true, Ren'Py will attempt to enable SDL3 high pixel densitiy on Windows. If false, it will not.
+"""
+
+after_init_callbacks: list[Callable[[], None]] = []
+"""
+A list of callbacks that are called at the very end of the init phase, before the game starts normal execution for the
+first time. These are run just after defaults are set up, but only once, and before script statements are run.
+"""
+
+minimum_prediction_time_ns: int = 1000000
+"""
+The minimum amount of time Ren'Py will spend on predicting images even if there is a
+frame to be drawn, in nanoseconds.
 """
 
 
@@ -1696,5 +1830,7 @@ def post_init():
     if renpy.config.raise_image_exceptions is None:
         renpy.config.raise_image_exceptions = renpy.config.developer
 
-    if renpy.config.raise_image_load_exceptions:
+    if renpy.config.raise_image_load_exceptions is None:
         renpy.config.raise_image_load_exceptions = renpy.config.developer
+
+    renpy.display.im.thread_local.raise_image_load_exceptions = bool(renpy.config.raise_image_load_exceptions)

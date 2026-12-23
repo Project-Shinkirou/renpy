@@ -6,6 +6,7 @@ These environment variables may disappear or change between Ren'Py releases.
 
 The following environment variables control the behavior of Ren'Py:
 
+
 .. envvar:: RENPY_DEBUG_SOUND
 
     If set, Ren'Py will generate exceptions when audio errors occur.
@@ -32,6 +33,13 @@ The following environment variables control the behavior of Ren'Py:
 
     The path to an .edit.py file telling Ren'Py how to invoke a text editor.
     See :doc:`editor` for more information.
+
+.. envvar:: RENPY_GLSL_VERSION
+
+    Forces the GLSL dialect Ren'Py emits shaders in. 300 and 330 select the
+    modern dialect and 100 and 120 the legacy one, emitted as the version the
+    platform uses. When not set, Ren'Py will choose the dialect from what the
+    OpenGL context reports supporting.
 
 .. envvar:: RENPY_GL_ENVIRON
 
@@ -95,6 +103,11 @@ The following environment variables control the behavior of Ren'Py:
     The path to a directory where Ren'Py stores it's saves. The actual saves
     for a game are stored in a game-specific path underneath this directory.
 
+.. envvar:: RENPY_SCREENSHOT_CLIPBOARD
+
+    If set to 0, screenshots taken with the screenshot key are not copied to
+    the clipboard.
+
 .. envvar:: RENPY_SCREENSHOT_PATTERN
 
     A pattern used to create screenshot filenames. It should contain a single
@@ -123,9 +136,9 @@ The following environment variables control the behavior of Ren'Py:
 
 .. envvar:: RENPY_SOUND_BUFSIZE
 
-    This controls the sound buffer size. Values larger than the default (2048)
-    can prevent sound from skipping, at the cost of a larger delay from when a
-    sound is invoked to when it is played.
+    This controls the sound buffer size. Larger values can prevent sound from
+    skipping, at the cost of a larger delay from when a sound is invoked to
+    when it is played.
 
 .. envvar:: RENPY_TEST_VC_REVISION
 
@@ -152,7 +165,23 @@ The following environment variables control the behavior of Ren'Py:
 As Ren'Py uses SDL, its behavior can also be controlled by the SDL environment
 variables.
 
+On desktop POSIX systems, including Linux, macOS, and BSD, Ren'Py ensures that
+the native character locale and the environment inherited by external programs
+use UTF-8. This allows tools such as native file dialogs to handle translated
+text. An already UTF-8 character locale is left unchanged. Otherwise, Ren'Py
+tries ``C.UTF-8``, ``C.utf8``, and the character-category-only ``UTF-8`` locale,
+using the first available locale with a UTF-8 encoding.
+
+This changes ``LC_CTYPE``, not the language selected by ``LANG`` or
+``LANGUAGE``. If ``LC_ALL`` overrides the character locale, Ren'Py removes it
+after preserving its effective settings in the other locale categories.
+Numeric, monetary, date, message, and collation settings are preserved.
+If the environment's locale is invalid or no usable UTF-8 locale is available,
+Ren'Py prints a warning and retains the original locale and environment.
+This normalization does not apply to Windows, Android, iOS, or web builds.
+
 At startup, Ren'Py will look in the Ren'Py directory (the one containing
 renpy.exe or renpy.py) for the file :file:`environment.txt`. If it exists, it will be
 evaluated as a Python file, and the values defined in that file will be used as
-the default values of environment variables.
+the default values of environment variables. Character-locale normalization
+takes place after these defaults are loaded.

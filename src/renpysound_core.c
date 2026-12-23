@@ -22,16 +22,17 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 
 #include "renpysound_core.h"
+#include "ffmedia.h"
 #include <Python.h>
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_thread.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_thread.h>
 #include <stdio.h>
 #include <string.h>
-#include <renpy.pygame.surface_api.h>
+#include <renpy/pygame/surface_api.h>
 
 apply_audio_filter_type RPS_apply_audio_filter = NULL;
 
-SDL_mutex *name_mutex;
+SDL_Mutex *name_mutex;
 
 #ifdef __EMSCRIPTEN__
 
@@ -46,8 +47,8 @@ SDL_mutex *name_mutex;
 /* These prevent the audio callback from running when held. Use this to
    prevent the audio callback from running while the state of the audio
    system is being changed. */
-#define LOCK_AUDIO() { SDL_LockAudio(); }
-#define UNLOCK_AUDIO() { SDL_UnlockAudio(); }
+#define LOCK_AUDIO() { SDL_LockAudioStream(audio_stream); }
+#define UNLOCK_AUDIO() { SDL_UnlockAudioStream(audio_stream); }
 
 /* This is held while the current track is being changed by the audio callback,
    and can also be held to the current track doesn't change while things are
@@ -65,10 +66,11 @@ void media_init(int rate, int status, int equal_mono);
 
 void media_advance_time(void);
 void media_sample_surfaces(SDL_Surface *rgb, SDL_Surface *rgba);
-MediaState *media_open(SDL_RWops *, const char *);
+MediaState *media_open(SDL_IOStream *, const char *);
 void media_want_video(MediaState *, int);
 void media_start_end(MediaState *, double, double);
 void media_start(MediaState *);
+void media_seek(MediaState *, double);
 void media_pause(MediaState *, int);
 void media_close(MediaState *);
 
@@ -201,6 +203,15 @@ static inline float log_power(float power) {
  */
 struct Channel {
 
+    /* Lifecycle state of the active stream. ENDED retains the decoder for an
+     * explicit seek, but is not considered actively playing. */
+    enum {
+        CHANNEL_IDLE = 0,
+        CHANNEL_PLAYING = 1,
+        CHANNEL_PAUSED = 2,
+        CHANNEL_ENDED = 3,
+    } state;
+
     /* The currently playing stream, NULL if this sample isn't playing
        anything. */
     struct MediaState *playing;
@@ -319,6 +330,11 @@ struct Channel *channels = NULL;
  */
 SDL_AudioSpec audio_spec;
 
+/*
+ * The audio stream.
+ */
+SDL_AudioStream *audio_stream;
+
 static int ms_to_samples(int ms) {
     return ((long long) ms) * audio_spec.freq / 1000;
 }
@@ -332,6 +348,7 @@ static void start_stream(struct Channel* c, int reset_fade) {
     if (!c) return;
 
     c->pos = 0;
+    c->state = c->paused ? CHANNEL_PAUSED : CHANNEL_PLAYING;
     if (!c->queued) {
         c->playing_pad = audio_spec.freq * 2;
     }
@@ -349,6 +366,42 @@ static void start_stream(struct Channel* c, int reset_fade) {
 
 static void free_stream(struct MediaState *ss) {
     media_close(ss);
+}
+
+/*
+ * Frees the playing and queued streams of a channel, with their names and
+ * audio filters, and resets their settings. Called with the GIL and the
+ * audio lock held.
+ */
+static void free_channel_streams(struct Channel *c) {
+
+    if (c->playing) {
+        free_stream(c->playing);
+        c->playing = NULL;
+    }
+
+    free(c->playing_name);
+    c->playing_name = NULL;
+    c->playing_tight = 0;
+    c->playing_start_ms = 0;
+    c->playing_relative_volume = 1.0;
+    c->playing_synchro_start = 0;
+
+    Py_CLEAR(c->playing_audio_filter);
+
+    if (c->queued) {
+        free_stream(c->queued);
+        c->queued = NULL;
+    }
+
+    free(c->queued_name);
+    c->queued_name = NULL;
+    c->queued_tight = 0;
+    c->queued_start_ms = 0;
+    c->queued_relative_volume = 1.0;
+    c->queued_synchro_start = 0;
+
+    Py_CLEAR(c->queued_audio_filter);
 }
 
 
@@ -417,10 +470,17 @@ void RPS_set_channel_count(int count) {
     channel_count = count;
 }
 
-static void callback(void *userdata, Uint8 *stream, int length) {
+static void callback(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
 
-    // Convert the length to samples.
-    length /= (2 * sizeof(float));
+    if (additional_amount <= 0) {
+        return;
+    }
+
+    const int bytes_per_frame = 2 * sizeof(float);
+    int length = additional_amount / bytes_per_frame;
+    if (additional_amount % bytes_per_frame) {
+        length++;
+    }
 
     float mix_buffer[length * 2];
     short stream_buffer[length * 2];
@@ -439,7 +499,7 @@ static void callback(void *userdata, Uint8 *stream, int length) {
 
         struct Channel *c = &channels[channel];
 
-        if (! c->playing || c->paused) {
+        if (! c->playing || c->paused || c->state == CHANNEL_ENDED) {
             c->last_playing = 0;
             continue;
         }
@@ -454,6 +514,22 @@ static void callback(void *userdata, Uint8 *stream, int length) {
 
             // Decode some amount of data.
             read_length = media_read_audio(c->playing, (Uint8 *) stream_buffer, mixleft * 2 * sizeof(short));
+
+            /* The decoder is seeking, and has no audio from the new position
+             * yet. Mix nothing from this channel until it does, rather than
+             * taking it as the end of the stream. During a fadeout, mix
+             * silence instead, so the fade and the stop keep their timing. */
+            if (read_length < 0) {
+                if (c->stop_samples > 0) {
+                    memset(stream_buffer, 0, mixleft * 2 * sizeof(short));
+                    read_length = mixleft * 2 * sizeof(short);
+                } else if (c->stop_samples != 0) {
+                    break;
+                } else {
+                    read_length = 0;
+                }
+            }
+
             read_length /= (2 * sizeof(short));
 
             // If we're done with this stream, skip to the next.
@@ -473,6 +549,15 @@ static void callback(void *userdata, Uint8 *stream, int length) {
 
                     c->playing_pad -= read_length;
                     memset(stream_buffer, 0, read_length * 2 * sizeof(short));
+
+                } else if (read_length == 0 && c->stop_samples != 0 && !c->queued) {
+                    /* Natural EOF with no queued stream. Retain the media
+                     * object for explicit seek, but stop treating the
+                     * channel as actively playing. */
+                    post_event(c);
+                    c->state = CHANNEL_ENDED;
+                    c->last_playing = 0;
+                    break;
 
                 } else {
 
@@ -523,7 +608,11 @@ static void callback(void *userdata, Uint8 *stream, int length) {
 
                     UNLOCK_NAME()
 
-                    start_stream(c, !old_tight);
+                    if (c->playing) {
+                        start_stream(c, !old_tight);
+                    } else {
+                        c->state = CHANNEL_IDLE;
+                    }
 
                     continue;
                 }
@@ -553,7 +642,7 @@ static void callback(void *userdata, Uint8 *stream, int length) {
 
         }
 
-        c->last_playing = 1;
+        c->last_playing = (c->state == CHANNEL_ENDED) ? 0 : 1;
     }
 
     if (channel_count == 1) {
@@ -589,9 +678,11 @@ static void callback(void *userdata, Uint8 *stream, int length) {
             right = -1.0;
         }
 
-        ((float *) stream)[i * 2] = left;
-        ((float *) stream)[i * 2 + 1] = right;
+        mix_buffer[i * 2] = left;
+        mix_buffer[i * 2 + 1] = right;
     }
+
+    SDL_PutAudioStreamData(stream, mix_buffer, length * bytes_per_frame);
 }
 
 
@@ -610,8 +701,14 @@ static int check_channel(int c) {
     }
 
     if (c >= num_channels) {
+
+        /* The audio callback reads the channels array, so keep it from
+         * running while the array moves. */
+        LOCK_AUDIO();
+
         struct Channel *extended_channels = realloc(channels, sizeof(struct Channel) * (c + 1));
         if (extended_channels == NULL) {
+            UNLOCK_AUDIO();
             error(RPS_ERROR);
             error_msg = "Unable to allocate additional channels.";
             return -1;
@@ -632,6 +729,8 @@ static int check_channel(int c) {
         }
 
         num_channels = c + 1;
+
+        UNLOCK_AUDIO();
     }
 
     return 0;
@@ -642,7 +741,7 @@ static int check_channel(int c) {
  * Loads the provided stream. Returns the stream on success, NULL on
  * failure.
  */
-struct MediaState *load_stream(SDL_RWops *rw, const char *ext, double start, double end, int video) {
+struct MediaState *load_stream(SDL_IOStream *rw, const char *ext, double start, double end, int video) {
     struct MediaState *rv;
     rv = media_open(rw, ext);
     if (rv == NULL)
@@ -651,7 +750,7 @@ struct MediaState *load_stream(SDL_RWops *rw, const char *ext, double start, dou
     }
     media_start_end(rv, start, end);
 
-    if (video) {
+    if (video & 3) {
         media_want_video(rv, video);
     }
 
@@ -660,7 +759,7 @@ struct MediaState *load_stream(SDL_RWops *rw, const char *ext, double start, dou
 }
 
 
-void RPS_play(int channel, SDL_RWops *rw, const char *ext, const char *name, int synchro_start, int fadein, int tight, double start, double end, float relative_volume, PyObject *audio_filter) {
+void RPS_play(int channel, SDL_IOStream *rw, const char *ext, const char *name, int synchro_start, int fadein, int tight, double start, double end, float relative_volume, PyObject *audio_filter) {
 
     struct Channel *c;
 
@@ -672,36 +771,8 @@ void RPS_play(int channel, SDL_RWops *rw, const char *ext, const char *name, int
 
     LOCK_AUDIO();
 
-    /* Free playing and queued samples. */
-    if (c->playing) {
-        free_stream(c->playing);
-        c->playing = NULL;
-        free(c->playing_name);
-        c->playing_name = NULL;
-        c->playing_tight = 0;
-        c->playing_start_ms = 0;
-        c->playing_relative_volume = 1.0;
-
-        if (c->playing_audio_filter) {
-            Py_DECREF(c->playing_audio_filter);
-            c->queued_audio_filter = NULL;
-        }
-    }
-
-    if (c->queued) {
-        free_stream(c->queued);
-        c->queued = NULL;
-        free(c->queued_name);
-        c->queued_name = NULL;
-        c->queued_tight = 0;
-        c->queued_start_ms = 0;
-        c->queued_relative_volume = 1.0;
-
-        if (c->queued_audio_filter) {
-            Py_DECREF(c->queued_audio_filter);
-            c->queued_audio_filter = NULL;
-        }
-    }
+    free_channel_streams(c);
+    c->state = CHANNEL_IDLE;
 
     /* Allocate playing sample. */
 
@@ -735,7 +806,7 @@ void RPS_play(int channel, SDL_RWops *rw, const char *ext, const char *name, int
     error(SUCCESS);
 }
 
-void RPS_queue(int channel, SDL_RWops *rw, const char *ext, const char *name, int synchro_start, int fadein, int tight, double start, double end, float relative_volume, PyObject *audio_filter) {
+void RPS_queue(int channel, SDL_IOStream *rw, const char *ext, const char *name, int synchro_start, int fadein, int tight, double start, double end, float relative_volume, PyObject *audio_filter) {
 
     struct Channel *c;
 
@@ -746,7 +817,7 @@ void RPS_queue(int channel, SDL_RWops *rw, const char *ext, const char *name, in
     c = &channels[channel];
 
     /* If we're not playing, then we should play instead of queue. */
-    if (!c->playing) {
+    if (!c->playing || c->state == CHANNEL_ENDED) {
         RPS_play(channel, rw, ext, name, synchro_start, fadein, tight, start, end, relative_volume, audio_filter);
         return;
     }
@@ -783,7 +854,8 @@ void RPS_queue(int channel, SDL_RWops *rw, const char *ext, const char *name, in
     c->queued_name = strdup(name);
     c->queued_fadein = fadein;
     c->queued_tight = tight;
-    c->queued_synchro_start = synchro_start;
+    /* Synchronize initial playback, not the handoff from a playing stream. */
+    c->queued_synchro_start = 0;
 
     c->queued_start_ms = (int) (start * 1000);
     c->queued_relative_volume = relative_volume;
@@ -822,37 +894,8 @@ void RPS_stop(int channel) {
         post_event(c);
     }
 
-    /* Free playing and queued samples. */
-    if (c->playing) {
-        free_stream(c->playing);
-        c->playing = NULL;
-        free(c->playing_name);
-        c->playing_name = NULL;
-        c->playing_start_ms = 0;
-        c->playing_relative_volume = 1.0;
-        c->playing_synchro_start = 0;
-    }
-
-    if (c->playing_audio_filter) {
-        Py_DECREF(c->playing_audio_filter);
-        c->playing_audio_filter = NULL;
-    }
-
-    if (c->queued) {
-        free_stream(c->queued);
-        c->queued = NULL;
-        free(c->queued_name);
-        c->queued_name = NULL;
-        c->queued_start_ms = 0;
-        c->queued_relative_volume = 1.0;
-        c->queued_synchro_start = 0;
-
-    }
-
-    if (c->queued_audio_filter) {
-        Py_DECREF(c->queued_audio_filter);
-        c->queued_audio_filter = NULL;
-    }
+    c->state = CHANNEL_IDLE;
+    free_channel_streams(c);
 
     UNLOCK_AUDIO();
 
@@ -919,7 +962,7 @@ int RPS_queue_depth(int channel) {
 
     LOCK_NAME();
 
-    if (c->playing) rv++;
+    if (c->playing && c->state != CHANNEL_ENDED) rv++;
     if (c->queued) rv++;
 
     UNLOCK_NAME();
@@ -927,6 +970,32 @@ int RPS_queue_depth(int channel) {
     error(SUCCESS);
 
     return rv;
+}
+
+/*
+ * Returns the lifecycle state of the active stream. ENDED means natural EOF
+ * was reached while the decoder is retained for an explicit seek.
+ */
+int RPS_get_state(int channel) {
+    int state;
+    struct Channel *c;
+
+    if (check_channel(channel)) {
+        return CHANNEL_IDLE;
+    }
+
+    if (!initialized) {
+        return CHANNEL_IDLE;
+    }
+
+    c = &channels[channel];
+
+    LOCK_AUDIO();
+    state = c->state;
+    UNLOCK_AUDIO();
+
+    error(SUCCESS);
+    return state;
 }
 
 PyObject *RPS_playing_name(int channel) {
@@ -987,6 +1056,10 @@ void RPS_fadeout(int channel, int ms) {
                 c->queued_name = NULL;
                 c->queued_start_ms = 0;
                 c->queued_relative_volume = 1.0;
+
+                /* The filter belongs to the queued stream, and would
+                 * otherwise move to a channel with nothing playing. */
+                Py_CLEAR(c->queued_audio_filter);
         }
     }
 
@@ -1037,11 +1110,19 @@ void RPS_pause(int channel, int pause) {
 
     c = &channels[channel];
 
+    LOCK_AUDIO();
+
     c->paused = pause;
+
+    if (c->playing && c->state != CHANNEL_ENDED) {
+        c->state = pause ? CHANNEL_PAUSED : CHANNEL_PLAYING;
+    }
 
     if (c->playing) {
         media_pause(c->playing, pause);
     }
+
+    UNLOCK_AUDIO();
 
     error(SUCCESS);
 
@@ -1054,13 +1135,68 @@ void RPS_pause(int channel, int pause) {
 void RPS_global_pause(int pause) {
     int i;
 
-    SDL_PauseAudio(pause);
+    if (pause) {
+        SDL_PauseAudioStreamDevice(audio_stream);
+    } else {
+        /* Keep the callback stopped while the channel states are updated. */
+    }
+
+    LOCK_AUDIO();
 
     for (i = 0; i < num_channels; i++) {
         if (channels[i].playing) {
             media_pause(channels[i].playing, pause);
+            if (channels[i].state != CHANNEL_ENDED) {
+                channels[i].state = pause ? CHANNEL_PAUSED : CHANNEL_PLAYING;
+            }
         }
     }
+
+    UNLOCK_AUDIO();
+
+    if (!pause) {
+        SDL_ResumeAudioStreamDevice(audio_stream);
+    }
+}
+
+/*
+ * Requests that the decoder for a channel seek to an absolute position in the
+ * source media. The actual FFmpeg calls run on the decoder thread.
+ */
+void RPS_seek(int channel, double position) {
+    struct Channel *c;
+
+    if (check_channel(channel)) {
+        return;
+    }
+
+    if (position < 0.0) {
+        position = 0.0;
+    }
+
+    c = &channels[channel];
+
+    LOCK_AUDIO();
+
+    if (c->playing) {
+        c->pos = (int) (position * audio_spec.freq) - ms_to_samples(c->playing_start_ms);
+        if (c->pos < 0) {
+            c->pos = 0;
+        }
+
+        media_seek(c->playing, position);
+
+        /* Play an ended stream again from the new position. Nothing is
+         * queued behind an ended stream, so pad it as start_stream does. */
+        if (c->state == CHANNEL_ENDED) {
+            c->state = c->paused ? CHANNEL_PAUSED : CHANNEL_PLAYING;
+            c->playing_pad = audio_spec.freq * 2;
+        }
+    }
+
+    UNLOCK_AUDIO();
+
+    error(SUCCESS);
 }
 
 
@@ -1079,7 +1215,9 @@ int RPS_get_pos(int channel) {
 
     LOCK_NAME();
 
-    if (c->playing) {
+    /* An ENDED channel keeps its decoder only for an explicit seek; report
+     * it as not playing, as before natural EOF retained the decoder. */
+    if (c->playing && c->state != CHANNEL_ENDED) {
         rv = samples_to_ms(c->pos) + c->playing_start_ms;
     } else {
         rv = -1;
@@ -1107,7 +1245,7 @@ double RPS_get_duration(int channel) {
 
     LOCK_NAME();
 
-    if (c->playing) {
+    if (c->playing && c->state != CHANNEL_ENDED) {
         rv = media_duration(c->playing);
     } else {
         rv = 0.0;
@@ -1266,12 +1404,16 @@ PyObject *RPS_read_video(int channel) {
     }
 
     c = &channels[channel];
-    MediaState *playing = c->playing;
 
+    /* An ENDED channel keeps its decoder only for an explicit seek, and has
+     * no frames to show. */
+    MediaState *playing = (c->state != CHANNEL_ENDED) ? c->playing : NULL;
+
+    /* The read keeps the GIL. Streams are only closed with the GIL held, so
+     * the periodic thread can't close this one during the read. The read
+     * doesn't wait for the decoder, which may itself need the GIL. */
     if (playing) {
-        Py_BEGIN_ALLOW_THREADS
         surf = media_read_video(playing);
-        Py_END_ALLOW_THREADS
     }
 
     error(SUCCESS);
@@ -1285,6 +1427,63 @@ PyObject *RPS_read_video(int channel) {
 
 }
 
+
+static void RPS_video_yuv_capsule_destructor(PyObject *capsule) {
+	MediaVideoYUV *frame = PyCapsule_GetPointer(capsule, "renpy.videoyuv");
+
+	if (frame) {
+		media_free_video_yuv(frame);
+		PyMem_Free(frame);
+	}
+}
+
+
+PyObject *RPS_read_video_yuv(int channel) {
+	struct Channel *c;
+	MediaVideoYUV *frame;
+	int got_frame;
+	PyObject *capsule;
+
+	if (check_channel(channel)) {
+		Py_INCREF(Py_None);
+		return Py_None;
+	}
+
+	c = &channels[channel];
+
+	/* An ENDED channel keeps its decoder only for an explicit seek, and has
+	 * no frames to show. */
+	if (!c->playing || c->state == CHANNEL_ENDED) {
+		Py_INCREF(Py_None);
+		return Py_None;
+	}
+
+	frame = PyMem_Calloc(1, sizeof(*frame));
+	if (!frame) {
+		return PyErr_NoMemory();
+	}
+
+	/* The read keeps the GIL, as in RPS_read_video. */
+	got_frame = media_read_video_yuv(c->playing, frame);
+
+	if (!got_frame) {
+		PyMem_Free(frame);
+		error(SUCCESS);
+		Py_INCREF(Py_None);
+		return Py_None;
+	}
+
+	capsule = PyCapsule_New(frame, "renpy.videoyuv", RPS_video_yuv_capsule_destructor);
+	if (!capsule) {
+		media_free_video_yuv(frame);
+		PyMem_Free(frame);
+		return NULL;
+	}
+
+	error(SUCCESS);
+	return capsule;
+}
+
 int RPS_video_ready(int channel) {
     struct Channel *c;
     int rv;
@@ -1295,7 +1494,10 @@ int RPS_video_ready(int channel) {
 
     c = &channels[channel];
 
-    if (c->playing) {
+    /* An ENDED channel keeps its decoder only for an explicit seek. Report it
+     * as ready, as before natural EOF retained the decoder, so that it doesn't
+     * hold back the redraw of other movies. */
+    if (c->playing && c->state != CHANNEL_ENDED) {
         rv = media_video_ready(c->playing);
     } else {
         rv = 1;
@@ -1321,10 +1523,10 @@ void RPS_set_video(int channel, int video) {
     c->video = video;
 }
 
-
 /*
  * Initializes the sound to the given frequencies, channels, and
- * sample buffer size.
+ * sample buffer size. If samples is greater than 0, it's passed to SDL as the
+ * requested device buffer size, in sample frames. Otherwise, SDL chooses.
  */
 void RPS_init(int freq, int stereo, int samples, int status, int equal_mono, int linear_fades_) {
 
@@ -1333,35 +1535,46 @@ void RPS_init(int freq, int stereo, int samples, int status, int equal_mono, int
     }
 
     name_mutex = SDL_CreateMutex();
+    if (name_mutex == NULL) {
+        error(SDL_ERROR);
+        return;
+    }
 
-#ifndef __EMSCRIPTEN__
-#if PY_VERSION_HEX < 0x03070000
-    PyEval_InitThreads();
-#endif
-#endif
-
-
-
-    if (SDL_Init(SDL_INIT_AUDIO)) {
+    if (! SDL_Init(SDL_INIT_AUDIO)) {
+        SDL_DestroyMutex(name_mutex);
+        name_mutex = NULL;
         error(SDL_ERROR);
         return;
     }
 
     audio_spec.freq = freq;
-    audio_spec.format = AUDIO_F32;
+    audio_spec.format = SDL_AUDIO_F32;
     audio_spec.channels = stereo;
-    audio_spec.samples = samples;
-    audio_spec.callback = callback;
-    audio_spec.userdata = NULL;
+    // callback and userdata are passed to SDL_OpenAudioDeviceStream
 
-    if (SDL_OpenAudio(&audio_spec, NULL)) {
+    if (samples > 0) {
+        char samples_string[32];
+        snprintf(samples_string, sizeof(samples_string), "%d", samples);
+        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, samples_string);
+    } else {
+        // Don't keep a size requested before a game reload.
+        SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
+    }
+
+    audio_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &audio_spec, callback, NULL);
+    if (audio_stream == NULL) {
+        /* SDL_Init succeeded, so undo the subsystem before a caller retries
+         * with another driver (for example, the dummy driver). */
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        SDL_DestroyMutex(name_mutex);
+        name_mutex = NULL;
         error(SDL_ERROR);
         return;
     }
 
     media_init(audio_spec.freq, status, equal_mono);
 
-    SDL_PauseAudio(0);
+    SDL_ResumeAudioStreamDevice(audio_stream);
 
     linear_fades = linear_fades_;
 
@@ -1379,14 +1592,19 @@ void RPS_quit() {
     int i;
 
     LOCK_AUDIO();
-    SDL_PauseAudio(1);
+    SDL_PauseAudioStreamDevice(audio_stream);
     UNLOCK_AUDIO();
 
     for (i = 0; i < num_channels; i++) {
         RPS_stop(i);
     }
 
-    SDL_CloseAudio();
+    SDL_DestroyAudioStream(audio_stream);
+    audio_stream = NULL;
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+
+    SDL_DestroyMutex(name_mutex);
+    name_mutex = NULL;
 
     num_channels = 0;
     initialized = 0;
@@ -1444,7 +1662,7 @@ void RPS_periodic() {
 		if (d->stream) {
         	media_close(d->stream);
 		}
-		
+
         struct Dying *next_d = d->next;
 
         if (d->audio_filter) {

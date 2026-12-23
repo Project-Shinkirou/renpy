@@ -350,4 +350,3 @@ translate italian strings:
     # game/screens.rpy:1086
     old "Opens the accessibility menu."
     new "Apre il menu di accessibilità."
-

@@ -26,10 +26,6 @@
 # the end of the init phase, before the game begins running, and can
 # decide if the game runs or some other action occurs.
 
-from __future__ import division, absolute_import, with_statement, print_function, unicode_literals
-from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, round, str, tobytes, unicode  # *
-
-
 import argparse
 import os
 import sys
@@ -124,7 +120,7 @@ class ArgumentParser(argparse.ArgumentParser):
         )
 
         self.add_argument(
-            "--version", action="version", version=renpy.version, help="Displays the version of Ren'Py in use."
+            "--version", action="version", version=renpy.version_only, help="Displays the version of Ren'Py in use."
         )
 
         self.add_argument(
@@ -163,7 +159,7 @@ class ArgumentParser(argparse.ArgumentParser):
             "--warp",
             dest="warp",
             default=None,
-            help="This takes as an argument a filename:linenumber pair, and tries to warp to the statement before that line number. It is only valid in conjuction with the run command.",
+            help="This takes as an argument a filename:linenumber pair, and tries to warp to the statement before that line number. It is only valid in conjunction with the run command.",
         )
 
         dump = self.add_argument_group(
@@ -317,6 +313,8 @@ def bootstrap():
 
     if args.command == "lint":
         args.lint = True
+    elif args.command == "compile":
+        args.compile = True
 
     return args
 

@@ -20,37 +20,15 @@
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import os
+import io
 import sys
 import subprocess
-import io
 import textwrap
 
 # Shinki's owner thread uses the ordinary bootstrap without process/window ownership.
 def shinki_embedded():
     return "shinki_renpy_bridge" in sys.modules and sys.modules["shinki_renpy_bridge"].session_active()
 
-
-# Encoding and sys.stderr/stdout handling ######################################
-
-FSENCODING = sys.getfilesystemencoding() or "utf-8"
-
-# Sets the default encoding to utf-8.
-old_stdout = sys.stdout
-old_stderr = sys.stderr
-
-
-def _setdefaultencoding(name):
-    """
-    This is install in sys to prevent games from trying to change the default
-    encoding.
-    """
-
-
-sys.setdefaultencoding = _setdefaultencoding  # type: ignore
-
-
-sys.stdout = old_stdout
-sys.stderr = old_stderr
 
 import renpy.error
 
@@ -114,6 +92,7 @@ def mac_start(fn):
     os.start compatibility for mac.
     """
     import shlex
+
     os.system("open " + shlex.quote(fn))  # type: ignore
 
 
@@ -223,26 +202,106 @@ def relaunch():
         subprocess.Popen([sys.executable] + sys.argv)
 
 
+def set_utf8_locale() -> None:
+    """
+    Align the native character locale and inherited subprocess environment with UTF-8.
+
+    Run only during desktop POSIX startup, before engine threads are started.
+    Other locale categories are preserved, including those overridden by LC_ALL.
+    If no usable UTF-8 locale is available, warn and retain the original settings.
+    """
+    if os.name != "posix" or renpy.android or renpy.ios or renpy.emscripten:
+        return
+
+    import locale
+
+    original = locale.setlocale(locale.LC_CTYPE)
+    configured = False
+
+    try:
+        # Python's UTF-8 mode can mask a non-UTF-8 environment inherited by native children.
+        locale.setlocale(locale.LC_CTYPE, "")
+        if locale.getencoding().lower().replace("-", "") == "utf8":
+            configured = True
+            return
+
+        for candidate in ("C.UTF-8", "C.utf8", "UTF-8"):
+            try:
+                locale.setlocale(locale.LC_CTYPE, candidate)
+            except locale.Error:
+                continue
+
+            if locale.getencoding().lower().replace("-", "") == "utf8":
+                break
+        else:
+            raise locale.Error("none of C.UTF-8, C.utf8, or UTF-8 is available with a UTF-8 encoding")
+
+        override = os.environ.get("LC_ALL")
+        if override:
+            categories = ["LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"]
+            if sys.platform.startswith("linux"):
+                categories.extend(
+                    ["LC_PAPER", "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION"]
+                )
+
+            for category in categories:
+                os.environ[category] = override
+
+            del os.environ["LC_ALL"]
+
+        os.environ["LC_CTYPE"] = candidate
+        configured = True
+    except locale.Error as e:
+        sys.stderr.write(
+            f"Warning: Could not configure a UTF-8 character locale: {e}. "
+            "Keeping the original locale; native dialogs and other external tools may not handle non-ASCII text.\n"
+        )
+    finally:
+        if not configured:
+            locale.setlocale(locale.LC_CTYPE, original)
 
 
-def bootstrap(renpy_base):
+def set_android_umask():
+    """
+    On Android, gives what the process creates group access. Android starts
+    apps with an owner-only umask, but external storage relies on group access:
+    a directory there inherits the setgid bit and the ext_data_rw group, which
+    only helps adb and storage tools if the group can use it. That can't be
+    added with chmod afterwards, as the app isn't in the group, and so the
+    kernel would clear the setgid bit.
+    """
+
+    if renpy.android:
+        os.umask(0o007)
+
+
+def bootstrap(renpy_base: str):
     global renpy
 
     import renpy.config
     import renpy.log
 
+    set_android_umask()
+
+    # In case of invocation with system python, check that it's run with -X utf8
+    if not sys.flags.utf8_mode:
+        import locale
+        if locale.getpreferredencoding(False).lower() != "utf-8":
+            raise Exception("Ren'Py requires Python to be run with -X utf8.")
+
+    if not isinstance(renpy_base, str):
+        raise TypeError("renpy_base must be a string.")
+
     # Remove a legacy environment setting.
     if os.environ.get("SDL_VIDEODRIVER", "") == "windib":
         del os.environ["SDL_VIDEODRIVER"]
-
-    if not isinstance(renpy_base, str):
-        renpy_base = str(renpy_base, FSENCODING)
 
     renpy.config.renpy_base = renpy_base
 
     # Handle any file deletions or renamed that were deferred from a previous update.
 
     import renpy.update.deferred
+
     if renpy.update.deferred.init() and renpy.windows:
         relaunch()
         sys.exit(0)
@@ -272,6 +331,8 @@ def bootstrap(renpy_base):
                 if k not in os.environ:
                     os.environ[k] = str(v)
 
+    set_utf8_locale()
+
     # Get a working name for the game.
     name = os.path.basename(sys.argv[0])
 
@@ -288,8 +349,6 @@ def bootstrap(renpy_base):
 
     if args.basedir:
         basedir = os.path.abspath(args.basedir)
-        if not isinstance(basedir, str):
-            basedir = basedir.decode(FSENCODING)
     else:
         basedir = renpy_base
 
@@ -314,7 +373,6 @@ def bootstrap(renpy_base):
 
     # Set up Ren'Py specific exception handling.
     sys.excepthook = excepthook
-
 
     # Check that we have installed pygame properly. This also deals with
     # weird cases on Windows and Linux where we can't import modules. (On
@@ -373,10 +431,16 @@ def bootstrap(renpy_base):
     if shinki_embedded():
         sys.modules["shinki_renpy_bridge"].install_hooks()
 
+    # This must run before init_importer, as importing truststore through the Ren'Py importer
+    # would cache the game's Python files before the game directory is known.
+    if not renpy.emscripten:
+        renpy.compat.ca.use_system_certificates()
+
     renpy.importer.init_importer()
 
     if renpy.emscripten:
         import renpy.gl2.live2d
+
         renpy.gl2.live2d.web_init()
 
     exit_status = None
@@ -447,18 +511,22 @@ def bootstrap(renpy_base):
 
         renpy.display.tts.tts(None)  # type: ignore
 
+        # The preload thread is started when renpy.display.im is imported, so stop it even if
+        # the display was never initialized.
+        renpy.display.im.cache.quit()  # type: ignore
 
         # Embedded sessions release draw/audio once, through reload_all, while the
         # context and Interface are still usable for the official memory cleanup.
         if not shinki_embedded():
             if renpy.display.draw:  # type: ignore
-                renpy.display.im.cache.quit()  # type: ignore
                 renpy.display.draw.quit()  # type: ignore
 
             renpy.audio.audio.quit()
 
         for cb in renpy.config.python_exit_callbacks:
             cb()
+
+        renpy.pygame.surface._quit_surface_deallocation()
 
         # Prevent subprocess from throwing errors while trying to run it's
         # __del__ method during shutdown.

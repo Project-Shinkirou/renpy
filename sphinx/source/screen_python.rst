@@ -66,6 +66,14 @@ sensitive, and when it is selected.
 
         This defaults to returning None.
 
+    .. method:: get_mouse(self)
+
+        This gets a default mouse cursor for a button, if a specific
+        mouse cursor is not assigned. It should return the cursor name,
+        or None if a cursor is not known.
+
+        This defaults to returning None.
+
     .. method:: periodic(self, st)
 
         This method is called once at the start of each interaction,
@@ -137,6 +145,14 @@ the adjustment and styles.
         This gets a default tooltip for this button, if a specific
         tooltip is not assigned. It should return the tooltip value,
         or None if a tooltip is not known.
+
+        This defaults to returning None.
+
+    .. method:: get_mouse(self)
+
+        This gets a default mouse cursor for a bar, if a specific mouse
+        cursor is not assigned. It should return the cursor name, or
+        None if a cursor is not known.
 
         This defaults to returning None.
 
@@ -244,7 +260,7 @@ becomes::
         text "This is a test."
 
 Creator-defined screen language statements must be registered in a ``python early`` block.
-What's more, the filename containing the creator-defined statement must be be loaded earlier
+What's more, the filename containing the creator-defined statement must be loaded earlier
 than any file that uses it. Since Ren'Py loads files in the Unicode sort order of their paths,
 it generally makes sense to prefix the name of any file registering a user-defined
 statement with 01, or some other small number.

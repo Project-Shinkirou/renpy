@@ -21,6 +21,10 @@
 
 from renpy.uguu.gl cimport *
 
+from renpy.gl2.gl2draw cimport GL2DrawingContext
+from renpy.gl2.gl2model cimport GL2Model
+from renpy.gl2.gl2mesh cimport Mesh
+
 cdef class Program:
 
     # The name of this program.
@@ -32,9 +36,15 @@ cdef class Program:
     # The text of the vertex and fragment shaders.
     cdef public object vertex
     cdef public object fragment
+    cdef public object variable_specs
+
+    # True if the linked program should be available as a binary.
+    cdef bint binary_retrievable
 
     # Objects used to set attributes and uniforms.
     cdef public list attributes
     cdef public list uniform_setters
 
     cdef GLuint load_shader(self, GLenum shader_type, source) except 0
+
+    cpdef void draw(self, GL2DrawingContext context, GL2Model model, Mesh mesh)

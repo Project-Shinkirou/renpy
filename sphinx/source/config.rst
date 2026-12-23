@@ -97,6 +97,17 @@ These take functions that are called when certain events occur. These are not th
 callbacks - ones corresponding to more specific features are listed in the section on
 that feature.
 
+Callbacks can be registered with the :func:`renpy.callback` function, a Python decorator that
+automatically registers a function with the appropriate callback list based on the functon name,
+which automatically gets pluralized.  For example::
+
+    @renpy.callback
+    def start_callback():
+        import time
+        global actual_start_time
+        acual_start_time = time.time()
+
+
 .. var:: config.after_default_callbacks = [ ... ]
 
     A list of functions that are called (with no arguments) whenever
@@ -107,6 +118,20 @@ that feature.
 
     Similar to the default statement, these callbacks are a good place
     to add data to the game that does not exist, but needs to.
+
+    This callbacks is also run between the init phase and the start of the game, and so can be used to initialize
+    callbacks that need to be run when th
+
+.. var:: config.after_init_callbacks = [ ... ]
+
+    A list of functions that are called (with no arguments) at the very end of the init phase, before the game starts
+    normal execution for the first time. These are run after :var:`config.after_default_callbacks`, and so this is t
+    he place to set up callbacks that need access to default data. (The difference is that this is only run once,
+    while :var:`config.after_default_callbacks` is run after rollback and loading a save.)
+
+    The suggested use for this is setting up other callbacks that require access to default data. Other operations
+    may not work - this runs after most config variables shouldn't be changed, so changing them here may not have
+    the desired effect, but before actual game execution begins.
 
 .. var:: config.context_callbacks = [ ]
 
@@ -214,6 +239,9 @@ that feature.
 
     There is a default callback in this list that is used to implement
     ``window auto``.
+
+    A callback can call :func:`renpy.get_rollback_identifier` to get an
+    identifier that can later be used to roll back to the statement.
 
 .. var:: config.with_callback = None
 
@@ -353,6 +381,14 @@ Display
     The highest level of :ref:`automatic oversampling <automatic-oversampling>` that
     Ren'Py will use. If None, automatic oversampling is disabled.
 
+.. var:: config.blur_virtual_pixels = True
+
+    If True, the :tpref:`blur` transform property is measured in virtual
+    pixels, so a blur keeps its strength relative to the game when the window
+    is resized. If False, it's measured in drawable pixels, as it was in
+    Ren'Py 8.5 and earlier, so a blur is stronger relative to the game in a
+    smaller window, and weaker in a larger one.
+
 .. var:: config.display_start_callbacks = [ ]
 
     This contains a list of functions that are called after Ren'Py
@@ -372,6 +408,12 @@ Display
     The default value of the :ref:`u_lod_bias <u-lod-bias>` uniform,
     which controls the mipmap level Ren'Py uses.
 
+.. var:: config.gl_program_cache = False
+
+    If True, Ren'Py caches compiled OpenGL programs on disk for reuse on
+    subsequent launches. This can reduce shader loading time on supported
+    native renderers. Unsupported renderers compile shaders normally.
+
 .. var:: config.gl_resize = True
 
     Determines if the user is allowed to resize an OpenGL-drawn window.
@@ -382,11 +424,13 @@ Display
     performance test. This image will be shown for 5 frames or .25
     seconds, on startup. It will then be automatically hidden.
 
-.. var:: config.mesh_oversample = 1.0
+.. var:: config.mesh_oversample = 8.0
 
     Determines how much mesh textures can be oversampled by. This, in turn, controls the maximum
     amount a mesh can be scaled up by before it introduces additional blurriness, at the risk of
     creating excessive large textures when a mesh is scaled up greatly.
+
+    Meshes created by the :tpref:`blur` transform property are never oversampled.
 
 .. var:: config.minimum_presplash_time = 0.0
 
@@ -441,6 +485,14 @@ Display
 File I/O
 --------
 
+.. var:: config.add_to_special_directories = True
+
+    If True, the directories in :var:`config.audio_directories` and :var:`config.image_directories` are searched
+    when a file is loaded by name, after the directories in :var:`config.special_directory_map`. If False, only the
+    directories in :var:`config.special_directory_map` are searched.
+
+    This defaults to False for games that declare compatibility with Ren'Py 8.5 or earlier.
+
 .. var:: config.file_open_callback = None
 
     If not None, this is a function that is called with the file name
@@ -462,6 +514,24 @@ File I/O
     This gets its default value from the RENPY_OPEN_FILE_ENCODING
     environment variable.
 
+.. var:: config.renamed_files = { ... }
+
+    A map from file names to new file names. When Ren'Py looks for a file by
+    one of the keys in this dictionary, it will instead look for the
+    corresponding value. This is useful for handling files that have been
+    renamed - for example, when font filenames change between versions of a
+    bundled font. The keys must be lower-case and use forward slashes as
+    path separators.
+
+    Ren'Py uses this to handle some renamed files internally, so creators should add to this dictionary rather than
+    replacing it entirely.
+
+.. var:: config.special_directory_map = { 'images' : [ 'images' ], 'audio' : [ 'audio' ], 'fonts' : [ 'fonts' ], ... }
+
+    This maps the special directory names ('images', 'audio', 'fonts') to a list of directories that will
+    be searched for that kind of file. These are only used when loading a filename, and are searched before
+    :var:`config.image_directories` and :var:`config.audio_directories`, which also control the automatic definition
+    of images and audio. New special directory names may be added in future versions of Ren'Py.
 
 History
 -------
@@ -492,7 +562,9 @@ Images
 .. var:: config.image_directories = [ "images" ]
 
     A list of one or more directories that Ren'Py searches for images, as described in the :ref:`images-directory` section.
-    The directories are searched in order, and the first directory that contains the image is used.
+    The directories are searched in order, and the first directory that contains the image is used. When an image file
+    is loaded by name, these directories are searched after those in :var:`config.special_directory_map`, unless
+    :var:`config.add_to_special_directories` is False.
 
     This should be set at init priority -1 or lower to ensure that it is set before the images are defined. This
     can be done with::
@@ -503,7 +575,7 @@ Images
 
 .. var:: config.image_extensions =  [ ".jpg", ".jpeg", ".png", ".webp", ".avif", ".svg" ]
 
-    A list of of file extensions that Ren'Py will use when searching for images, as described in the :ref:`images-directory` section.
+    A list of file extensions that Ren'Py will use when searching for images, as described in the :ref:`images-directory` section.
 
 
 Input, Focus, and Events
@@ -566,6 +638,32 @@ Input, Focus, and Events
     If True, pygame-like JOYSTICK events are passed to Displayables event
     handlers. If not, those are consumed by Ren'Py.
 
+.. var:: config.pygame_events = [ ]
+
+    A list of :doc:`pygame <pygame>` event types that Ren'Py should receive
+    in addition to the events it uses itself. Ren'Py blocks the other
+    events, so they never reach the event methods of
+    :doc:`creator-defined displayables <cdd>`. For example, to receive
+    touch finger events::
+
+        init python:
+            import pygame
+
+            config.pygame_events += [
+                pygame.FINGERDOWN,
+                pygame.FINGERMOTION,
+                pygame.FINGERUP,
+                pygame.FINGERCANCELED,
+            ]
+
+    The event types, and the fields each event has, are listed in
+    :doc:`pygame_events`.
+
+    The event types that are available, and the fields each event has, come
+    from the version of SDL that Ren'Py uses, and may change in major
+    versions of Ren'Py. Games that use this variable may need to change
+    when Ren'Py is upgraded.
+
 .. var:: config.web_input = True
 
     If True, the web platform will use the browser's input system to
@@ -601,9 +699,12 @@ Layers
     applied to all layers. If a layer name is listed here, it should
     not be listed in :var:`config.layers` or :var:`config.top_layers`.
 
-.. var:: config.choice_layer = "screens"
+.. var:: config.choice_layer = None
 
     The layer the choice screen (used by the menu statement) is shown on.
+    If None, the screen's :scpref:`layer` property is used,
+    defaulting to "screens". This defaults to "screens" for games that declare
+    compatibility with Ren'Py 8.5 or earlier.
 
 .. var:: config.clear_layers = [ ... ]
 
@@ -661,16 +762,26 @@ Layers
     The :func:`renpy.add_layer` can add layers to this variable without
     needing to know the original contents.
 
+.. var:: config.nvl_choice_layer = None
+
+    The layer the NVL choice screen is shown on. If None, the screen's
+    :scpref:`layer` property is used, defaulting to "screens".
+    This defaults to "screens" for games that declare compatibility with
+    Ren'Py 8.5 or earlier.
+
 .. var:: config.overlay_layers = [ 'overlay', ... ]
 
     This is a list of all of the overlay layers. Overlay layers are
     cleared before the overlay functions are called. "overlay" should
     always be in this list.
 
-.. var:: config.say_layer = "screens"
+.. var:: config.say_layer = None
 
-    The layer the say screen is shown on. This layer should be in
-    :var:`config.context_clear_layers`.
+    The layer the say screen is shown on. If None, the screen's
+    :scpref:`layer` property is used, defaulting to "screens".
+    The resulting layer should be in :var:`config.context_clear_layers`.
+    This defaults to "screens" for games that declare compatibility with
+    Ren'Py 8.5 or earlier.
 
 .. var:: config.sticky_layers = [ "master", ... ]
 
@@ -702,13 +813,19 @@ Layers
 Media (Music, Sound, and Video)
 -------------------------------
 
+.. var:: config.audio_directories = [ 'audio' ]
+
+    A list of directories that are searched for audio files and used to populate the
+    :ref:`audio-namespace`. When an audio file is loaded by name, these directories are searched after
+    those in :var:`config.special_directory_map`, unless :var:`config.add_to_special_directories` is False.
+
 .. var:: config.audio_filename_callback = None
 
     If not None, this is a function that is called with an audio filename,
     and is expected to return a second audio filename, the latter of which
     will be played.
 
-    This is intended for use when an a games has audio file formats changed,
+    This is intended for use when a game has audio file formats changed,
     but it's not desired to update the game script.
 
     As video files are played using the audio subsystem, this is also called for video files.
@@ -753,9 +870,10 @@ Media (Music, Sound, and Video)
 .. var:: config.fadeout_audio = 0.016
 
     The default audio fadeout time that's used to fade out audio, when
-    audio is stopped with the ``stop`` statement or :func:`renpy.music.stop`,
-    or when a new audio track is started with the ``play`` statement or
-    :func:`renpy.music.play`. This is not used when queued audio begins.
+    audio is stopped with the ``stop`` statement, :func:`renpy.music.stop`, or
+    ``renpy.sound.stop``, or when a new audio track is started with the
+    ``play`` statement, :func:`renpy.music.play`, or ``renpy.sound.play``.
+    This is not used when queued audio begins.
 
     A short fadeout is the default to prevent clicks and pops when
     audio is stopped or changed.
@@ -847,7 +965,7 @@ Media (Music, Sound, and Video)
 .. var:: config.web_video_base = "./game"
 
     When playing a movie in the web browser, this is a URL that
-    is appended to to the movie filename to get the full URL
+    is appended to the movie filename to get the full URL
     to play the movie from. It can include directories in it, so
     "https://share.renpy.org/movies-for-mygame" would also be fine.
 
@@ -917,7 +1035,7 @@ Mouse
 
     If a displayable is given, the mouse cursor is hidden, and the
     displayable is shown above anything else. This displayable is
-    responsible for positioning and drawing a sythetic mouse
+    responsible for positioning and drawing a synthetic mouse
     cursor, and so should probably be a :func:`MouseDisplayable`
     or something very similar.
 
@@ -957,11 +1075,18 @@ Paths
     :file:`data.rpa`, :file:`patch01.rpa`, and :file:`patch02.rpa`,
     this variable will be populated with ``['patch02', 'patch01', 'data']``.
 
+.. var:: config.basedir = ...
+
+    The full path leading to the game's base directory. This is a read-only
+    variable. This is usually the directory above the :file:`game/` directory. It contains logs like :file:`log.txt`
+    and on PC plaforms contains the executable used to launch the game. There is no guarantee any file will be there,
+    as on Android files are stored inside the package.
+
 .. var:: config.gamedir = ...
 
     The full path leading to the game's :file:`game/` directory. This is a
-    read-only variable. There is no guarantee that any file will be there,
-    typically on platforms such as android.
+    read-only variable. There is no guarantee that any file will be there, as on
+    Android files are stored inside the package.
 
 .. var:: config.savedir = ...
 
@@ -993,7 +1118,7 @@ Quit
     A list of functions that are called without any arguments when
     Ren'Py is either terminating or reloading the script. This is
     intended to free resources, such as opened files or started threads,
-    that arte created inside init code, if such things aren't freed
+    that are created inside init code, if such things aren't freed
     automatically.
 
 .. var:: config.quit_on_mobile_background = False
@@ -1029,7 +1154,7 @@ Rollback
 
     A list of class objects that should not generate a warning that
     the object supported rollback in the past, but do not now. If you
-    have intentionally removed rollack support from a class, place
+    have intentionally removed rollback support from a class, place
     the class object in this list and the warning will be suppressed.
 
     Chances are, you don't want to use this - you want to add ``object``
@@ -1187,6 +1312,10 @@ Saving and Loading
     If True, the game will autosave. If False, no autosaving will
     occur.
 
+.. var:: config.has_sync = True
+
+    If True, Ren'Py Sync is enabled. If False, it is disabled.
+
 .. var:: config.keep_screenshot_entering_menu = False
 
     If True, a screenshot taken with :class:`FileTakeScreenshot` will be kept
@@ -1278,6 +1407,10 @@ Saving and Loading
     in the save file. Each line consists of a relative size estimate, the path
     to the object, information about if the object is an alias, and a
     representation of the object.
+
+.. var:: config.failed_save_dump = True
+
+    Similar to :var:`config.save_dump`, but only triggers when the save fails.
 
 .. var:: config.save_json_callbacks = [ ... ]
 
@@ -1488,6 +1621,19 @@ Screenshots
 Self-Voicing / Text to Speech
 -----------------------------
 
+.. var:: config.auto_image_alt = False
+
+    If True, images displayed without an explicit :propref:`alt` style property
+    will be announced using their image name and attributes.
+
+
+.. var:: config.auto_screenreader_voicing = True
+
+    If True, Ren'Py will automatically enable screen reader voicing on launch
+    if an active screen reader (such as NVDA, JAWS, VoiceOver, or Orca) is
+    detected.
+
+
 .. var:: config.tts_substitutions = [ ]
 
     This is a list of (pattern, replacement) pairs that are used to perform
@@ -1518,13 +1664,6 @@ Self-Voicing / Text to Speech
 
     Will cause the string "Ren'Py is pronounced ren'py." to be voiced as if
     it were "Ren Pie is pronounced ren pie."
-
-.. var:: config.tts_voice = None
-
-    If not None, a string giving a non-default voice that is used to
-    play back text-to-speech for self voicing. The possible choices are
-    platform specific, and so this should be set in a platform-specific
-    manner. (It may make sense to change this in translations, as well.)
 
 
 Showing Images
@@ -1631,6 +1770,11 @@ Showing Images
     When True, Ren'Py will scan images to find the bounding box of the
     non-transparent pixels, and only load those pixels into a texture.
 
+.. var:: config.predict_shaders = True
+
+    If True, shader combinations used by predicted displayables are
+    compiled during expensive idle prediction.
+
 .. var:: config.predict_statements = 32
 
     This is the number of statements, including the current one, to
@@ -1645,7 +1789,8 @@ Showing Images
     A function that's used in place of :func:`renpy.scene` by the :ref:`scene
     statement <scene-statement>`. Note that this is used to clear the screen,
     and :var:`config.show` is used to show a new image. This should have the same
-    signature as :func:`renpy.scene`.
+    signature as :func:`renpy.scene`. If the function does not accept a `tag`
+    parameter (or ``**kwargs``), it is called without it.
 
 .. var:: config.show = renpy.show
 
@@ -1723,6 +1868,14 @@ Text and Fonts
 
     If no key is found, None is looked up, and the resulting mode is used.
 
+.. var:: config.font_memory_buffer_size = 2097152
+
+    When using the harfbuzz text shaper, each font file smaller than this
+    many bytes (2 MB, by default) is loaded entirely into memory, which makes
+    accessing it faster. Font files this size or larger are read from disk or
+    the archive as needed, which saves memory for large fonts, such as those
+    that cover Chinese, Japanese, and Korean.
+
 .. var:: config.font_name_map = { }
 
     This is a map from (font name) to (font filepath/fontgroup). Font names
@@ -1759,6 +1912,16 @@ Text and Fonts
     a font. In this case, requests for a bold italic version of vera
     will get a bold italic version of vera, rather than a bold version
     of the italic vera.
+
+.. var:: config.font_size_adjust = { }
+
+    This is a dictionary mapping font names to size adjustments. The name is a string.
+    The size adjustment may be a float, in which case it is multiplied with the original
+    size. The size adjustment may also be a function that takes the filename (a string) and
+    the original size (a float) as arguments, and returns the adjusted size.
+
+    This can be used to adjust multiple font families to be the same visual size.
+    This only works with scalable fonts.
 
 .. var:: config.hyperlink_handlers = { ... }
 
@@ -1831,9 +1994,10 @@ Text and Fonts
     <menus>` statements. Each is expected to return new
     (or the same) strings to replace them.
 
-    These run very early in the say and menu statement processing, before
-    translation and substitutions are applied. For a filter that runs later,
-    see :var:`config.replace_text`.
+    These run very early in the say statement processing, and in menu
+    statement processing when :var:`config.use_menu_text_filter` is True,
+    before translation and substitutions are applied. For a filter that runs
+    later, see :var:`config.replace_text`.
 
 .. var:: config.textshader_callbacks = { }
 
@@ -1841,6 +2005,12 @@ Text and Fonts
     with the string are used, the function is called to return a string
     giving another textshader. This can be used to make a textshader that
     changes based on a persistent variable, for example.
+
+.. var:: config.use_menu_text_filter = True
+
+    If True, text in :doc:`menu <menus>` statements is passed through
+    :var:`config.say_menu_text_filter` and :var:`config.say_menu_text_filters`.
+    If False, menu text is left unchanged by those filters.
 
 
 Transitions
@@ -2084,7 +2254,7 @@ Translation
 
 .. var:: config.translate_ignore_who = [ ]
 
-    A list of strings giving characters that will not have tanslations generated. This is useful
+    A list of strings giving characters that will not have translations generated. This is useful
     for characters that are used for debugging or note purposes. This compares against string value
     of the expression in the statement. (So "e" will match ``e`` but not ``l``, even if e and l are
     the same object.)
@@ -2278,7 +2448,7 @@ Debugging
 
 .. var:: config.debug_prediction = False
 
-    If True, Ren'Py will will write information about and errors that
+    If True, Ren'Py will write information about and errors that
     occur during prediction (of execution flow, images, and screens) to
     log.txt and the console.
 
@@ -2372,6 +2542,13 @@ Debugging
     name of a label to use as a replacement for the missing label, or None
     to cause Ren'Py to raise an exception.
 
+.. var:: config.persist_after_tests = False
+
+    If False, Ren'Py quits once the tests run by the ``test`` command finish. If True,
+    the game keeps running afterwards, and the player can continue it with the mouse and
+    keyboard. The :option:`--persist` and :option:`--nopersist` options of the ``test``
+    command override this. See :doc:`testcases`.
+
 .. var:: config.profile = False
 
     If set to True, some profiling information will be output to
@@ -2399,7 +2576,12 @@ Debugging
 
     If None, this takes on the value of config.developer.
 
-    This is set to False when Ren'Py ignore an exception.
+    This also controls :propref:`focus_mask` displayables that fail to render.
+    If True, the exception is raised. If False, the error is logged and the
+    focus mask is ignored.
+
+    Ren'Py stops raising these exceptions when the player ignores an
+    exception, but does not change the value of this variable.
 
 .. var:: config.return_not_found_label = None
 

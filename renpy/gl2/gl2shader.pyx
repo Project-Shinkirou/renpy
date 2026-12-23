@@ -26,13 +26,16 @@ from renpy.gl2.gl2mesh cimport Mesh
 from renpy.gl2.gl2texture cimport GLTexture
 from renpy.gl2.gl2draw cimport GL2DrawingContext
 from renpy.gl2.gl2model cimport GL2Model
-from renpy.gl2.gl2uniform cimport Setter
+from renpy.gl2.gl2uniform cimport Setter, SamplerSetter
+from renpy.gl2.gl2statecache cimport GLStateCache, SCRATCH_POSITION, SCRATCH_ATTRIBUTE, SCRATCH_INDEX
 
 from renpy.display.matrix cimport Matrix
 
 from renpy.gl2.gl2uniform import generate_uniform_setter
+from renpy.gl2.gl2shadercache import FLAT_TYPES, FRAGMENT_OUTPUT, MAX_PROGRAM_BINARY_SIZE, parse_glsl_version
 
 import renpy
+import copy
 import random
 import re
 
@@ -43,11 +46,46 @@ class ShaderError(Exception):
     pass
 
 
+def supports_program_binaries(gles, version, extensions):
+    cdef GLint formats = 0
+
+    if renpy.emscripten:
+        return False
+
+    version = parse_glsl_version(version)
+
+    if gles:
+        if version is None or version < 300:
+            return False
+    elif (version is None or version < 410) and "GL_ARB_get_program_binary" not in extensions:
+        return False
+
+    if glGetProgramBinary == NULL or glProgramBinary == NULL or glProgramParameteri == NULL:
+        return False
+
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats)
+
+    return formats > 0
+
+
 GLSL_PRECISIONS = {
     "highp",
     "mediump",
     "lowp",
     }
+
+# Precision qualifiers ordered from weakest to strongest.
+GLSL_PRECISION_RANK = [ None, "lowp", "mediump", "highp" ]
+
+GLSL_INTERPOLATIONS = {
+    "flat",
+    "smooth",
+    "noperspective",
+    }
+
+# As above. A conflict resolves to flat, as that's the only qualifier that
+# changes what the shader is allowed to do.
+GLSL_INTERPOLATION_RANK = [ None, "smooth", "noperspective", "flat" ]
 
 ATTRIBUTE_TYPES = {
     "float" : 1,
@@ -73,6 +111,9 @@ UNIFORM_TYPES = {
     "mat3",
     "mat4",
     "sampler2D",
+    "sampler3D",
+    "samplerCube",
+    "sampler2DArray",
 }
 
 VARYING_TYPES = set(ATTRIBUTE_TYPES)| set(UNIFORM_TYPES)
@@ -94,6 +135,11 @@ class Variable:
     """
     Represents a variable parsed from a shader, as part of the parsing process.
     Returns an empty object if the line is not a variable.
+
+    Accepts two dialects for the storage class. The legacy dialect (GLSL ES 1.00)
+    spells these uniform, attribute, and varying, while the modern dialect
+    (GLSL ES 3.00) spells them uniform, in, and out. Both are normalized to the
+    legacy names, so that the two dialects can be freely mixed within a single shader.
     """
 
     storage: str|None = None
@@ -105,16 +151,33 @@ class Variable:
     name: str|None = None
     "The name of the variable."
 
+    shader_name: str
+    "The shader part that declared this variable."
+
     array: int|None = None
     "The size of the array, or None if not an array."
 
     line: str
     "The line of source code that the variable was parsed from, including qualifiers and the trailing semicolon."
 
-    def __init__(self, shader_name, line):
+    precision: str|None = None
+    "The precision qualifier (highp, mediump, or lowp). None if not given."
+
+    invariant: bool = False
+    "True if the variable was declared invariant."
+
+    interpolation: str|None = None
+    "The interpolation qualifier (flat, smooth, or noperspective). None if not given."
+
+    interpolation_warnings: set
+    "Unsupported interpolation modes already reported for this variable."
+
+    def __init__(self, shader_name, line, fragment=False):
 
         l = line.strip().rstrip("; ")
         self.line = l
+        self.shader_name = shader_name
+        self.interpolation_warnings = set()
 
         def match_word():
             nonlocal l
@@ -134,7 +197,31 @@ class Variable:
 
         token = match_word()
 
-        if token == "invariant":
+        if token == "layout":
+            if m := re.match(r'\s*\([^)]*\)', l):
+                l = l[m.end():]
+
+            if match_word() == "out":
+                raise ShaderError(
+                    f"In {shader_name}, '{line.strip()}' declares an additional fragment output. This "
+                    "syntax is reserved for multiple render targets. Location 0 is Ren'Py's "
+                    f"{renpy.gl2.gl2shadercache.FRAGMENT_OUTPUT}; outputs declared by a shader part will "
+                    "start at 1."
+                )
+
+            raise ShaderError(
+                f"In {shader_name}, layout qualifiers are not supported, in '{line.strip()}'. "
+                f"Declare the variable without one."
+            )
+
+        while True:
+            if token == "invariant":
+                self.invariant = True
+            elif token in GLSL_INTERPOLATIONS:
+                self.interpolation = token
+            else:
+                break
+
             token = match_word()
 
         if token == "uniform":
@@ -143,20 +230,38 @@ class Variable:
         elif token == "attribute":
             self.storage = "attribute"
             types = ATTRIBUTE_TYPES
-        elif token == "varying":
+        elif token == "varying" or token == "out":
             self.storage = "varying"
             types = VARYING_TYPES
+        elif token == "in":
+            if fragment:
+                self.storage = "varying"
+                types = VARYING_TYPES
+            else:
+                self.storage = "attribute"
+                types = ATTRIBUTE_TYPES
         else:
             self.storage = None
             return
 
+        if self.invariant and self.storage != "varying":
+            raise ShaderError(
+                f"In {shader_name}, invariant can only qualify a varying, not '{self.storage}', in '{line}'."
+            )
+
+        if self.interpolation and self.storage != "varying":
+            raise ShaderError(
+                f"In {shader_name}, {self.interpolation} can only qualify a varying, not '{self.storage}', in '{line}'."
+            )
+
         token = match_word()
 
-        if token in ( "highp", "mediump", "lowp"):
+        if token in GLSL_PRECISIONS:
+            self.precision = token
             token = match_word()
 
         if token not in types:
-            raise ShaderError(f"In {shader_name}, Unsupported type {token} in '{line}'. Only float, int, bool, vec<2-4>, ivec<2-4>, bvec<2-4>, mat<2-4>, and sampler2D are supported.")
+            raise ShaderError(f"In {shader_name}, Unsupported type {token} in '{line}'. Only float, int, bool, vec<2-4>, ivec<2-4>, bvec<2-4>, mat<2-4>, sampler2D, sampler3D, samplerCube, and sampler2DArray are supported.")
 
         self.type = token
 
@@ -172,6 +277,111 @@ class Variable:
         if l.rstrip():
             raise ShaderError("Spurious tokens after the name in '{}'.".format(line))
 
+    def declaration(self, fragment, gles, version):
+        """
+        Returns the GLSL declaration of this variable, in the dialect the
+        shader is being emitted in.
+
+        `fragment`
+            True if this is being emitted into a fragment shader.
+
+        `gles`
+            True if this is being emitted into an OpenGL ES context.
+
+        `version`
+            The GLSL version being targeted (100, 120, 300, or 330).
+        """
+
+        modern = version >= 300
+
+        if self.storage == "uniform":
+            storage = "uniform"
+        elif not modern:
+            storage = self.storage
+        elif self.storage == "attribute":
+            storage = "in"
+        else: # A varying is written by vertex and read by fragment.
+            storage = "in" if fragment else "out"
+
+        rv = []
+
+        # GLSL ES 3.00 permits invariant on the vertex output, but not on the
+        # matching fragment input. Desktop GLSL requires the matching input to
+        # be invariant as well.
+        if self.invariant and not (gles and version == 300 and fragment):
+            rv.append("invariant")
+
+        interpolation = self.interpolation
+
+        if interpolation is None and self.storage == "varying" and self.type in FLAT_TYPES:
+            interpolation = "flat"
+
+        unsupported = (
+            (interpolation == "flat" and not modern)
+            or (interpolation == "noperspective" and (not modern or gles))
+        )
+
+        if unsupported:
+            dialect = "GLSL ES {}".format(version) if gles else "desktop GLSL {}".format(version)
+            message = (
+                f"In shader {self.shader_name}, {interpolation} interpolation on {self.name} is not supported by "
+                f"{dialect}; it will be omitted."
+            )
+
+            if renpy.config.developer:
+                raise ShaderError(message)
+
+            warning = (interpolation, gles, version)
+
+            if warning not in self.interpolation_warnings:
+                self.interpolation_warnings.add(warning)
+                renpy.display.log.write("%s", message)
+
+            interpolation = None
+
+        if modern and self.storage == "varying" and interpolation is not None:
+            rv.append(interpolation)
+
+        rv.append(storage)
+
+        # Precision qualifiers were added to desktop GLSL in 1.30.
+        if self.precision and version != 120:
+            rv.append(self.precision)
+
+        rv.append(self.type)
+
+        name = self.name
+
+        if self.array is not None:
+            name = "{}[{}]".format(name, self.array)
+
+        rv.append(name)
+
+        return " ".join(rv)
+
+    def merge(self, other):
+        """
+        Returns a variable combining the qualifiers of this variable and
+        `other`, which must declare the same thing.
+        """
+
+        qualifiers = (self.precision, self.invariant, self.interpolation)
+
+        if qualifiers == (other.precision, other.invariant, other.interpolation):
+            return self
+
+        rv = copy.copy(self)
+
+        rv.invariant = self.invariant or other.invariant
+
+        rv.precision = max(
+            self.precision, other.precision, key=GLSL_PRECISION_RANK.index)
+
+        rv.interpolation = max(
+            self.interpolation, other.interpolation, key=GLSL_INTERPOLATION_RANK.index)
+
+        return rv
+
     def __hash__(self):
         return hash((self.storage, self.type, self.name, self.array))
 
@@ -179,15 +389,57 @@ class Variable:
         return (self.storage, self.type, self.name, self.array) == (other.storage, other.type, other.name, other.array)
 
 
+cdef inline void upload_mesh_scratch(GLStateCache cache, Mesh mesh, GLuint* vbo, GLuint* abo, GLuint* ibo) noexcept nogil:
+    vbo[0] = 0
+    abo[0] = 0
+    ibo[0] = 0
+
+    if not cache.core_profile:
+        return
+
+    vbo[0] = cache.upload_scratch(
+        SCRATCH_POSITION, GL_ARRAY_BUFFER,
+        mesh.points * mesh.point_size * sizeof(float), mesh.point_data)
+
+    if mesh.layout.stride:
+        abo[0] = cache.upload_scratch(
+            SCRATCH_ATTRIBUTE, GL_ARRAY_BUFFER,
+            mesh.points * mesh.layout.stride * sizeof(float), mesh.attribute)
+
+    ibo[0] = cache.upload_scratch(
+        SCRATCH_INDEX, GL_ELEMENT_ARRAY_BUFFER,
+        3 * mesh.triangles * sizeof(unsigned int), mesh.triangle)
+
+
+cdef inline void set_attribute_pointer(GLStateCache cache, GLuint buffer, GLint location, GLint size, int stride, const float* data, int offset) noexcept nogil:
+    cache.bind_array_buffer(buffer)
+
+    if buffer:
+        glVertexAttribPointer(location, size, GL_FLOAT, GL_FALSE, stride * sizeof(float), <const void*> (<size_t> offset * sizeof(float)))
+    else:
+        glVertexAttribPointer(location, size, GL_FLOAT, GL_FALSE, stride * sizeof(float), data + offset)
+
+
+cdef inline void draw_mesh_elements(GLStateCache cache, GLuint ibo, Mesh mesh) noexcept nogil:
+    cache.bind_element_buffer(ibo)
+
+    if ibo:
+        glDrawElements(GL_TRIANGLES, 3 * mesh.triangles, GL_UNSIGNED_INT, NULL)
+    else:
+        glDrawElements(GL_TRIANGLES, 3 * mesh.triangles, GL_UNSIGNED_INT, mesh.triangle)
+
+
 cdef class Program:
     """
     Represents an OpenGL program.
     """
 
-    def __init__(self, name, vertex, fragment):
+    def __init__(self, name, vertex, fragment, variable_specs=None):
         self.name = name
         self.vertex = vertex
         self.fragment = fragment
+        self.variable_specs = variable_specs
+        self.binary_retrievable = False
 
         # A list of Attribute objects
         self.attributes = [ ]
@@ -196,43 +448,149 @@ cdef class Program:
         # the uniforms.
         self.uniform_setters = [ ]
 
+    def make_binary_retrievable(self):
+        self.binary_retrievable = True
+
     def __dealloc__(self):
         glDeleteProgram(self.program)
 
-    def find_variables(self, source, seen_uniforms: set, samplers: int):
+    def find_variables(self, source, fragment=False):
 
         shader_name = "+".join(self.name)
+        specs = []
 
         for line in source.split("\n"):
 
             l = line.strip()
+
+            # Only top-level declarations are of interest here.
+            if not l.endswith(";"):
+                continue
+
+            if ("(" in l) or ("=" in l) or ("{" in l):
+                continue
+
             l = l.rstrip("; ")
 
             if not l:
                 continue
 
-            v = Variable(shader_name, l)
+            # This declaration is generated by shadercache.source. User-provided
+            # layout declarations have already been rejected by Variable.
+            if fragment and l == "layout(location = 0) out vec4 {}".format(FRAGMENT_OUTPUT):
+                continue
 
-            if v.storage == "uniform":
-                location = glGetUniformLocation(self.program, v.name.encode("utf-8"))
+            v = Variable(shader_name, l, fragment)
+
+            if v.storage == "uniform" or (v.storage == "attribute" and not fragment):
+                specs.append((v.storage, v.type, v.name, v.array, fragment))
+
+        return specs
+
+    def load_binary(self, binary):
+        cdef GLenum binary_format
+        cdef GLint status
+        cdef GLuint program
+        cdef bytes binary_data
+        cdef const char *binary_ptr
+
+        if glProgramBinary == NULL:
+            return False
+
+        binary_format, binary_data = binary
+
+        if not binary_data or len(binary_data) > MAX_PROGRAM_BINARY_SIZE:
+            return False
+
+        binary_ptr = binary_data
+        program = glCreateProgram()
+
+        glProgramBinary(program, binary_format, binary_ptr, len(binary_data))
+        glGetProgramiv(program, GL_LINK_STATUS, &status)
+
+        if status == GL_FALSE:
+            glDeleteProgram(program)
+            return False
+
+        self.program = program
+        self.find_program_variables()
+
+        return True
+
+    def get_binary(self):
+        cdef char *binary = NULL
+        cdef GLenum binary_format
+        cdef GLint binary_length
+        cdef GLsizei written = 0
+
+        if glGetProgramBinary == NULL:
+            return None
+
+        glGetProgramiv(self.program, GL_PROGRAM_BINARY_LENGTH, &binary_length)
+
+        if binary_length <= 0 or binary_length > MAX_PROGRAM_BINARY_SIZE:
+            return None
+
+        binary = <char *> malloc(binary_length)
+
+        if binary == NULL:
+            raise MemoryError()
+
+        try:
+            glGetProgramBinary(self.program, binary_length, &written, &binary_format, binary)
+
+            if written <= 0 or written > binary_length:
+                return None
+
+            return binary_format, binary[:written]
+        finally:
+            free(binary)
+
+    def find_program_variables(self):
+        cdef GLint max_samplers = 0
+
+        seen_uniforms = set()
+        samplers = 0
+
+        self.attributes = [ ]
+        self.uniform_setters = [ ]
+
+        if self.variable_specs is None:
+            self.variable_specs = self.find_variables(self.vertex) + self.find_variables(self.fragment, True)
+
+        shader_name = "+".join(self.name)
+
+        # Defaults given by the parts with default_ keyword arguments to renpy.register_shader.
+        defaults = renpy.gl2.gl2shadercache.get_uniform_defaults(self.name)
+
+        for storage, variable_type, name, array, fragment in self.variable_specs:
+            if storage == "uniform":
+                if name in seen_uniforms:
+                    continue
+
+                location = glGetUniformLocation(self.program, name.encode("utf-8"))
 
                 if location >= 0:
-                    setter, samplers = generate_uniform_setter(shader_name, location, v.name, v.type, v.array, samplers)
+                    seen_uniforms.add(name)
+                    setter, samplers = generate_uniform_setter(
+                        shader_name, location, name, variable_type, array, samplers, defaults)
                     self.uniform_setters.append(setter)
 
-            elif v.storage == "attribute":
+            elif storage == "attribute" and not fragment:
+                location = glGetAttribLocation(self.program, name.encode("utf-8"))
 
-                location = glGetAttribLocation(self.program, v.name.encode("utf-8"))
-
-                if v.array is None:
+                if array is None:
                     array = 1
-                else:
-                    array = v.array
 
                 if location >= 0:
-                    self.attributes.append(Attribute(v.name, location, ATTRIBUTE_TYPES[v.type] * array))
+                    self.attributes.append(Attribute(name, location, ATTRIBUTE_TYPES[variable_type] * array))
 
-        return samplers
+        glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_samplers)
+
+        if max_samplers > 0 and samplers > max_samplers:
+            raise ShaderError(
+                "Shader %s needs %d texture units, but this system provides %d." % (
+                    "+".join(self.name), samplers, max_samplers))
 
     cdef GLuint load_shader(self, GLenum shader_type, source) except 0:
         """
@@ -280,7 +638,6 @@ cdef class Program:
         cdef GLuint vertex
         cdef GLuint program
         cdef GLint status
-
         cdef char[1024] error
 
         vertex = self.load_shader(GL_VERTEX_SHADER, self.vertex)
@@ -289,6 +646,10 @@ cdef class Program:
         program = glCreateProgram()
         glAttachShader(program, vertex)
         glAttachShader(program, fragment)
+
+        if self.binary_retrievable and glProgramParameteri != NULL:
+            glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE)
+
         glLinkProgram(program)
 
         glGetProgramiv(program, GL_LINK_STATUS, &status)
@@ -314,48 +675,51 @@ cdef class Program:
         glDeleteShader(fragment)
 
         self.program = program
+        self.find_program_variables()
 
-        # Create self.uniform_setters
-        seen_uniforms = set()
-        samplers = 0
-
-        self.uniform_setters = [ ]
-
-        samplers = self.find_variables(self.vertex, seen_uniforms, samplers)
-        self.find_variables(self.fragment, seen_uniforms, samplers)
-
-    def draw(self, GL2DrawingContext context, GL2Model model, Mesh mesh):
+    cpdef void draw(self, GL2DrawingContext context, GL2Model model, Mesh mesh):
 
         cdef Attribute a
         cdef int i
         cdef dict properties
         cdef dict attribute_offsets
+        cdef GLStateCache cache = context.state_cache
+        cdef unsigned int required_mask = 0
+        cdef GLuint vbo, abo, ibo
 
-        glUseProgram(self.program)
+        cache.use_program(self.program)
 
         properties = context.properties
         attribute_offsets = mesh.layout.offset
 
-        # Set up the attributes.
+        mesh.upload_buffers(cache, &vbo, &abo, &ibo)
+
+        # Set up the attributes and build the mask of required attribute arrays.
         for a in self.attributes:
             if a.name == "a_position":
-                glVertexAttribPointer(a.location, mesh.point_size, GL_FLOAT, GL_FALSE, mesh.point_size * sizeof(float), mesh.point_data)
+                set_attribute_pointer(cache, vbo, a.location, mesh.point_size, mesh.point_size, mesh.point_data, 0)
+                required_mask |= (<unsigned int> 1 << a.location)
             else:
                 try:
                     offset = attribute_offsets[a.name]
-                    glVertexAttribPointer(a.location, a.size, GL_FLOAT, GL_FALSE, mesh.layout.stride * sizeof(float), mesh.attribute + <int> offset)
+                    set_attribute_pointer(cache, abo, a.location, a.size, mesh.layout.stride, mesh.attribute, <int> offset)
+                    required_mask |= (<unsigned int> 1 << a.location)
                 except KeyError:
                     shader_name = "+".join(self.name)
                     raise ShaderError(f"Shader {shader_name} requires attribute {a.name}, but it is not in the mesh.")
 
-            glEnableVertexAttribArray(a.location)
+        # Enable and disable only the vertex attrib arrays that changed.
+        cache.sync_attrib_arrays(required_mask)
 
         cdef Setter setter
 
         for setter in self.uniform_setters:
             try:
                 value = setter.getter.get(context, model)
-            except:
+            except renpy.game.CONTROL_EXCEPTIONS:
+                # A callable default given to renpy.register_shader runs game code, which may jump, quit, or restart.
+                raise
+            except Exception:
                 shader_name = "+".join(self.name)
                 raise ShaderError(f"Could not get value for uniform {setter.uniform_name} in shader {shader_name}, using {setter.getter!r}")
 
@@ -369,56 +733,57 @@ cdef class Program:
 
             if "color_mask" in properties:
                 mask_r, mask_g, mask_b, mask_a = properties["color_mask"]
-                glColorMask(mask_r, mask_g, mask_b, mask_a)
+                cache.set_color_mask(mask_r, mask_g, mask_b, mask_a)
 
             if "blend_func" in properties:
                 rgb_eq, src_rgb, dst_rgb, alpha_eq, src_alpha, dst_alpha = properties["blend_func"]
-                glBlendEquationSeparate(rgb_eq, alpha_eq)
-                glBlendFuncSeparate(src_rgb, dst_rgb, src_alpha, dst_alpha)
+                cache.set_blend(rgb_eq, alpha_eq, src_rgb, dst_rgb, src_alpha, dst_alpha)
 
-        glDrawElements(GL_TRIANGLES, 3 * mesh.triangles, GL_UNSIGNED_INT, mesh.triangle)
+        draw_mesh_elements(cache, ibo, mesh)
 
         if properties:
 
-            if "color_mask" in properties:
-                glColorMask(True, True, True, True)
-
             if "blend_func" in properties:
-                glBlendEquation(GL_FUNC_ADD)
-                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+                cache.set_blend(GL_FUNC_ADD, GL_FUNC_ADD, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
 
-        for a in self.attributes:
-            glDisableVertexAttribArray(a.location)
+            if "color_mask" in properties:
+                cache.set_color_mask(True, True, True, True)
 
-    def draw_ftl(self, GLuint texture, Mesh mesh):
+    def draw_ftl(self, GLStateCache cache, GLuint texture, Mesh mesh):
         """
         Draws the given texture using mesh, for the ftl alpha premultiply shader.
+
+        `cache`
+            The GL2Draw's GLStateCache, used to skip redundant GL calls.
         """
 
         cdef Attribute a
+        cdef unsigned int required_mask = 0
+        cdef GLuint vbo, abo, ibo
 
-        glUseProgram(self.program)
+        cache.use_program(self.program)
+
+        upload_mesh_scratch(cache, mesh, &vbo, &abo, &ibo)
 
         # Set up the attributes.
         for a in self.attributes:
             if a.name == "a_position":
-                glVertexAttribPointer(a.location, mesh.point_size, GL_FLOAT, GL_FALSE, mesh.point_size * sizeof(float), mesh.point_data)
+                set_attribute_pointer(cache, vbo, a.location, mesh.point_size, mesh.point_size, mesh.point_data, 0)
+                required_mask |= (<unsigned int> 1 << a.location)
             else:
                 offset = mesh.layout.offset.get(a.name, None)
                 if offset is None:
                     self.missing("mesh attribute", a.name)
 
-                glVertexAttribPointer(a.location, a.size, GL_FLOAT, GL_FALSE, mesh.layout.stride * sizeof(float), mesh.attribute + <int> offset)
+                set_attribute_pointer(cache, abo, a.location, a.size, mesh.layout.stride, mesh.attribute, <int> offset)
+                required_mask |= (<unsigned int> 1 << a.location)
 
-            glEnableVertexAttribArray(a.location)
+        cache.sync_attrib_arrays(required_mask)
 
         # There's only one setter, and it's for tex0.
-        cdef Setter setter = self.uniform_setters[0]
+        cdef SamplerSetter setter
 
         for setter in self.uniform_setters:
-            setter.set(None, texture)
+            setter.set_texture(cache, texture)
 
-        glDrawElements(GL_TRIANGLES, 3 * mesh.triangles, GL_UNSIGNED_INT, mesh.triangle)
-
-        for a in self.attributes:
-            glDisableVertexAttribArray(a.location)
+        draw_mesh_elements(cache, ibo, mesh)

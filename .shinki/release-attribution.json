@@ -4,7 +4,7 @@
   "upstream_identity": {
     "repo": "https://github.com/renpy/renpy",
     "ref_kind": "tag",
-    "ref_name": "8.5.3.26051504",
-    "commit": "39895c1e017f0b36ffea2447d97eccd69d76ee1c"
+    "ref_name": "8.6.2.26112614",
+    "commit": "b31387f3cdc2f642d65e4ecedbea2f47587d90cc"
   }
 }

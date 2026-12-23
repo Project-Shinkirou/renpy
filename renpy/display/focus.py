@@ -22,6 +22,7 @@
 # This file contains code to manage focus on the display.
 
 from __future__ import division, absolute_import, with_statement, print_function, unicode_literals
+import collections
 from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, round, str, tobytes, unicode  # *
 
 
@@ -174,6 +175,9 @@ screen_of_last_focused_names = set()
 # The widget currently grabbing the input, if any.
 grab = None
 
+# The focus name that each mouse button was pressed on.
+mouse_button_press = {}
+
 # The default focus for the current screen.
 global_focus = None
 
@@ -195,6 +199,36 @@ last_tooltip = None
 # Overrides the currently focused displayable.
 override = None
 
+focus_changes_since_event: collections.defaultdict[str|None, int] = collections.defaultdict(int)
+"Counts the number of changes to focus since the last input event."
+
+
+def clear_focus_changes_since_event() -> None:
+    """
+    Clears the count of focus changes since the last input event.
+    """
+
+    focus_changes_since_event.clear()
+
+
+def summarize_focus_changes_since_event() -> str:
+    """
+    Returns a string summarizing the focus changes since the last input event.
+    """
+
+    if not focus_changes_since_event:
+        return ""
+
+    summary = [ ]
+
+    for name, count in focus_changes_since_event.items():
+        if name is None:
+            summary.append(f"focus lost (x{count})")
+        else:
+            summary.append(f"\"{name}\" (x{count})")
+
+    return "Focus changes since last input event: " + ", ".join(summary)
+
 
 def set_focused(widget, arg, screen):
     global argument
@@ -212,7 +246,22 @@ def set_focused(widget, arg, screen):
     else:
         screen_of_focused_names = set()
 
-    renpy.game.context().scene_lists.focused = widget
+    sls = renpy.game.context().scene_lists
+
+    if renpy.config.developer:
+        if widget is sls.focused:
+            pass
+
+        elif widget is not None:
+            try:
+                name = widget._tts_all(True)
+                focus_changes_since_event[name] += 1
+            except Exception as e:
+                pass
+        else:
+            focus_changes_since_event[None] += 1
+
+    sls.focused = widget
 
     renpy.display.tts.displayable(widget)
 
@@ -249,12 +298,8 @@ def get_mouse():
     focused = get_focused()
     if focused is None:
         return None
-    else:
-        if isinstance(
-            focused, renpy.display.behavior.Button
-        ):  # this affects Button and all its subclasses (like Imagebutton)
-            return focused.style.mouse or "button"  # prioritize button style over default keyword
-        return focused.style.mouse
+
+    return focused._get_mouse()
 
 
 def get_tooltip(screen=None, last=False):
@@ -593,6 +638,8 @@ def clear_focus():
     Clears the focus when the window loses mouse focus.
     """
 
+    mouse_button_press.clear()
+
     if not grab:
         change_focus(None)
 
@@ -647,7 +694,17 @@ def mouse_handler(ev, x, y, default=False):
     if new_focus is None:
         new_focus = global_focus
 
-    return change_focus(new_focus, default=default)
+    rv = change_focus(new_focus, default=default)
+
+    if ev is not None:
+        if ev.type == pygame.MOUSEBUTTONDOWN:
+            focused = get_focused()
+            mouse_button_press[ev.button] = getattr(focused, "full_focus_name", None)
+
+        elif ev.type == pygame.MOUSEBUTTONUP:
+            ev._button_press_focus = mouse_button_press.pop(ev.button, None)
+
+    return rv
 
 
 # This focuses an extreme widget, which is one of the widgets that's

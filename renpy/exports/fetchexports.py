@@ -72,7 +72,6 @@ def fetch_pause():
         return
 
     if renpy.game.context().interacting:
-
         renpy.pygame.event.pump()
         renpy.audio.audio.periodic()
 
@@ -82,6 +81,107 @@ def fetch_pause():
         return
 
     renpy.exports.pause(0)
+
+
+class FetchProgress(object):
+    """
+    A file-like request body that tracks upload progress, and also tracks download progress for the response.
+    """
+
+    def __init__(self, data):
+        if data is None:
+            self.data = b""
+        elif isinstance(data, str):
+            self.data = data.encode("utf-8")
+        else:
+            self.data = data
+
+        self.upload_expected = len(self.data)
+        self.upload_current = 0
+        self.offset = 0
+
+        self.download_expected = 0
+        self.download_current = 0
+        self.monitoring_download = False
+
+    def __len__(self):
+        return self.upload_expected
+
+    def read(self, size=-1):
+        if size == -1:
+            chunk = self.data[self.offset :]
+            self.offset = self.upload_expected
+        else:
+            chunk = self.data[self.offset : self.offset + size]
+            self.offset += len(chunk)
+
+        self.upload_current += len(chunk)
+        return chunk
+
+    def tell(self):
+        """
+        Returns the current upload position. Having this lets requests record the position of the body, so it
+        can be rewound if the server redirects with a 307 or 308 status code.
+        """
+
+        return self.offset
+
+    def seek(self, position, whence=os.SEEK_SET):
+        """
+        Moves the upload position to `position`, which is only valid with whence=os.SEEK_SET, and resets the
+        upload progress to match. requests calls this to rewind the body before following a 307 or 308 redirect.
+        """
+
+        if whence != os.SEEK_SET:
+            raise OSError("FetchProgress only supports seeking from the start.")
+
+        self.offset = max(0, min(position, self.upload_expected))
+        self.upload_current = self.offset
+
+        return self.offset
+
+    def __iter__(self):
+        """
+        Yields the remaining data in chunks. requests only records the body position (and so can rewind it on a
+        redirect) for bodies that are iterable. Bodies with a read method are sent with read, not this.
+        """
+
+        while True:
+            chunk = self.read(65536)
+
+            if not chunk:
+                return
+
+            yield chunk
+
+    def get_progress(self):
+        if self.monitoring_download:
+            if self.download_expected == 0:
+                # If we don't know the size, return 0.0 until done.
+                return 0.0
+            return min(self.download_current / self.download_expected, 1.0)
+        else:
+            if self.upload_expected == 0:
+                return 1.0
+            return min(self.upload_current / self.upload_expected, 1.0)
+
+
+active_fetch_requests: set[FetchProgress] = set()
+"""The set of active fetch requests."""
+
+
+def get_fetch_requests_progress() -> float:
+    """
+    :undocumented:
+
+    Returns the progress of the currently active fetch requests as a float
+    between 0.0 and 1.0. If no fetches are in progress, returns 1.0.
+    """
+    if not active_fetch_requests:
+        return 1.0
+
+    total = sum(req.get_progress() for req in active_fetch_requests)
+    return total / len(active_fetch_requests)
 
 
 def fetch_requests(url, method, data, content_type, timeout, headers):
@@ -99,23 +199,52 @@ def fetch_requests(url, method, data, content_type, timeout, headers):
     # Because we don't have nonlocal yet.
     resp = [None]
 
+    progress = FetchProgress(data)
+    active_fetch_requests.add(progress)
+
     if data is not None:
         headers = dict(headers)
         headers["Content-Type"] = content_type
 
     def make_request():
         try:
-            r = requests.request(method, url, data=data, timeout=timeout, headers=headers, proxies=proxies)
+            r = requests.request(
+                method,
+                url,
+                data=progress if progress.upload_expected else None,
+                timeout=timeout,
+                headers=headers,
+                proxies=proxies,
+                stream=True,
+            )
             r.raise_for_status()
-            resp[0] = r.content  # type: ignore
+
+            progress.monitoring_download = True
+
+            # The Content-Length is only used for progress, so ignore it if the server sends something invalid.
+            try:
+                progress.download_expected = max(0, int(r.headers.get("Content-Length", 0)))
+            except ValueError:
+                progress.download_expected = 0
+
+            chunks = []
+            for chunk in r.iter_content(chunk_size=65536):
+                if chunk:
+                    chunks.append(chunk)
+                    progress.download_current += len(chunk)
+
+            resp[0] = b"".join(chunks)
         except Exception as e:
-            resp[0] = FetchError(str(e), e)  # type: ignore
+            resp[0] = FetchError(str(e), e)
 
     t = threading.Thread(target=make_request)
     t.start()
 
-    while resp[0] is None:
-        fetch_pause()
+    try:
+        while resp[0] is None:
+            fetch_pause()
+    finally:
+        active_fetch_requests.discard(progress)
 
     t.join()
 
@@ -163,7 +292,6 @@ def fetch_emscripten(url, method, data, content_type, timeout, headers):
     start = time.time()
 
     while True:
-
         fetch_pause()
 
         result = emscripten.run_script_string("""fetchFileResult({})""".format(fetch_id))
@@ -175,6 +303,7 @@ def fetch_emscripten(url, method, data, content_type, timeout, headers):
         if time.time() > start + timeout:
             status = "TIMEOUT"
             message = "Fetch timed out."
+            break
 
     try:
         if status == "OK":
@@ -186,6 +315,16 @@ def fetch_emscripten(url, method, data, content_type, timeout, headers):
 
     finally:
         os.unlink(fn)
+
+
+def get_fetch_emscripten_progress() -> float:
+    """
+    Returns the fetch progress on emscripten systems as a float between 0.0 and 1.0.
+    """
+
+    import emscripten
+
+    return emscripten.run_script_int("""fetchFileProgress() * 1000""") / 1000.0
 
 
 def fetch(
@@ -292,3 +431,17 @@ def fetch(
             return _json.loads(content)
     except Exception as e:
         raise FetchError("Failed to decode the result: " + str(e), e)
+
+
+def get_fetch_progress() -> float:
+    """
+    :doc: fetch
+
+    Returns the progress of the currently active fetch requests as a float
+    between 0.0 and 1.0. If no fetches are in progress, returns 1.0.
+    """
+
+    if renpy.emscripten:
+        return get_fetch_emscripten_progress()
+    else:
+        return get_fetch_requests_progress()

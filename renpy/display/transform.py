@@ -149,9 +149,18 @@ class TransformState(renpy.object.Object):
 
     def take_state(self, ts):
         d = self.__dict__
+        src = ts.__dict__
 
-        for k in all_properties:
+        for k in non_uniform_properties:
             d[k] = getattr(ts, k)
+
+        # Uniforms only live in __dict__ when explicitly set.
+        for k in d.keys() & uniforms:
+            if k not in src:
+                del d[k]
+
+        for k in src.keys() & uniforms:
+            d[k] = src[k]
 
         self.last_angle = ts.last_angle
         self.radius_sign = ts.radius_sign
@@ -247,7 +256,7 @@ class TransformState(renpy.object.Object):
                 0,
                 cxoffset,
                 cyoffset,
-                False,
+                bool(self.subpixel),
             )
 
         return (
@@ -652,6 +661,51 @@ class Proxy(object):
         return setattr(instance.state, self.name, value)
 
 
+def _predict_transform_shaders(transform, state, shaders):
+    local_shaders = []
+
+    if state.matrixcolor:
+        local_shaders.append("renpy.matrixcolor")
+
+    alpha = state.alpha
+
+    if alpha < 0.0:
+        alpha = 0.0
+    elif alpha > 1.0:
+        alpha = 1.0
+
+    if alpha != 1.0 or state.additive != 0.0:
+        local_shaders.append("renpy.alpha")
+
+    if state.shader is not None:
+        if isinstance(state.shader, str):
+            local_shaders.append(state.shader)
+        else:
+            local_shaders.extend(state.shader)
+
+    shaders = shaders + tuple(local_shaders)
+    mesh = state.mesh or (True if state.blur else None)
+
+    if mesh:
+        if state.blur is not None and state.blur > 0:
+            shaders += ("renpy.blur",)
+        else:
+            shaders += ("renpy.texture",)
+
+        renpy.gl2.gl2shadercache.predict_shader(shaders)
+
+    elif transform.child is None:
+        renpy.gl2.gl2shadercache.predict_shader(shaders + ("renpy.texture",))
+
+    for name in sorted(state.texture_uniforms or ()):
+        value = getattr(state, name, None)
+
+        if isinstance(value, Displayable):
+            renpy.display.predict.displayable(value)
+
+    return () if mesh else shaders
+
+
 class Transform(Container):
     """
     Documented in sphinx, because we can't scan this object.
@@ -711,13 +765,19 @@ class Transform(Container):
     children = []
     arguments = DEFAULT_ARGUMENTS
 
-
     # Default before we set this.
     child_size = (0, 0)
 
     raw_child = None
-    child_in_current_store: renpy.display.displayable.Displayable|None = None
+    child_in_current_store: renpy.display.displayable.Displayable | None = None
     original_child = None
+
+    atl_child: renpy.display.displayable.Displayable | None = None
+    """
+    The child most recently set by an ATL child statement, after it was
+    duplicated but before any transition was applied. None if the child was
+    set some other way.
+    """
 
     def __init__(
         self,
@@ -747,10 +807,10 @@ class Transform(Container):
         if child is not None:
             self.add(child)
 
-        self.raw_child: renpy.display.displayable.Displayable|None = child
+        self.raw_child: renpy.display.displayable.Displayable | None = child
         "The child, before it was duplicated."
 
-        self.original_child: renpy.display.displayable.Displayable|None = child
+        self.original_child: renpy.display.displayable.Displayable | None = child
         "The child that was passed to the constructor."
 
         self.state = TransformState()  # type: Any
@@ -823,6 +883,9 @@ class Transform(Container):
             return []
         else:
             return [self.child]
+
+    def predict_shaders(self, shaders):
+        return _predict_transform_shaders(self, self.state, shaders)
 
     # The default function chooses entries from self.arguments that match
     # the style prefix, and applies them to the state.
@@ -913,6 +976,11 @@ class Transform(Container):
         d = self()
         d.kwargs = {}
         d.take_state(self)
+
+        if isinstance(self, ATLTransform):
+            assert isinstance(d, ATLTransform)
+            d.block = self.block
+
         d.take_execution_state(self)
         d.st = self.st
         d.at = self.at
@@ -923,7 +991,25 @@ class Transform(Container):
         rv = self.copy()
 
         if self.child is not None:
-            rv.set_child(self.child._change_transform_child(child))
+            new_child = self.child._change_transform_child(child)
+            rv.set_child(new_child)
+
+            if isinstance(self, ATLTransform):
+                assert isinstance(rv, ATLTransform)
+
+                # ATL that shows the child it was given has that child compiled
+                # into its block. The child, before it was duplicated, is in the
+                # context, if ATL takes a child parameter.
+                old = [self.original_child, self.context.context.get("child", None)]
+                old = [i for i in old if i is not None]
+
+                rv.change_block_child(old, new_child)
+                rv.original_child = new_child
+
+                if "child" in rv.context.context:
+                    context = dict(rv.context.context)
+                    context["child"] = new_child
+                    rv.context = renpy.atl.Context(context)
 
         return rv
 
@@ -1033,6 +1119,7 @@ class Transform(Container):
             self.child_in_current_store = None
 
         self.raw_child = raw_child
+        self.atl_child = None
 
         self.child = child
         self.children = [child]
@@ -1281,6 +1368,21 @@ class ATLTransform(renpy.atl.ATLTransformBase, Transform):
                 renpy.game.interface.timeout(0)
             self.state.last_events = self.state.events
 
+    def predict_shaders(self, shaders):
+        if self.get_block() is None:
+            self.compile()
+
+        if self.properties is None:
+            return Transform.predict_shaders(self, shaders)
+
+        state = TransformState()
+        state.take_state(self.state)
+
+        for name, value in self.properties:
+            setattr(state, name, value)
+
+        return _predict_transform_shaders(self, state, shaders)
+
     def _repr_info(self):
         return repr((self.child, self.atl.loc))
 
@@ -1298,6 +1400,9 @@ diff4_properties = set()
 uniforms = set()
 gl_properties = set()
 
+# Properties copied unconditionally by TransformState.take_state.
+non_uniform_properties = set()
+
 
 def add_property(name, atl=any_object, default=None, diff=2):  # type: (str, Any, Any, int|None) -> None
     """
@@ -1308,6 +1413,7 @@ def add_property(name, atl=any_object, default=None, diff=2):  # type: (str, Any
         return
 
     all_properties.add(name)
+    non_uniform_properties.add(name)
     setattr(TransformState, name, default)
     setattr(Transform, name, Proxy(name))
     renpy.atl.PROPERTIES[name] = atl
@@ -1333,8 +1439,12 @@ def add_uniform(name, uniform_type):
 
     if uniform_type == "sampler2D":
         setattr(TransformState, name, TextureUniform(name))
+        add_gl_property("gl_texture_wrap_" + name[2:])
+        add_gl_property("gl_texture_scaling_" + name[2:])
+
 
     uniforms.add(name)
+    non_uniform_properties.discard(name)
 
 
 def add_gl_property(name):
@@ -1418,6 +1528,11 @@ add_gl_property("gl_texture_wrap_tex0")
 add_gl_property("gl_texture_wrap_tex1")
 add_gl_property("gl_texture_wrap_tex2")
 add_gl_property("gl_texture_wrap_tex3")
+add_gl_property("gl_texture_scaling")
+add_gl_property("gl_texture_scaling_tex0")
+add_gl_property("gl_texture_scaling_tex1")
+add_gl_property("gl_texture_scaling_tex2")
+add_gl_property("gl_texture_scaling_tex3")
 
 ALIASES = {
     "alignaround": (float, float),

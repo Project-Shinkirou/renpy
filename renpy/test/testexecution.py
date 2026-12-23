@@ -19,29 +19,36 @@
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-import argparse
+from collections.abc import Callable
 from textwrap import dedent
-from typing import Callable, Any
+from typing import Any
 
 import renpy
-import renpy.pygame as pygame
-
+from renpy import pygame
 from renpy.error import FrameSummary
-from renpy.test.testast import Node, BaseTestBlock, TestSuite, TestCase, TestHook, Exit
-from renpy.test.types import NodeState, NodeLocation, RenpyTestTimeoutError, HookType
-import renpy.test.testreporter as testreporter
-from renpy.test.testsettings import _test
+from renpy.test import testreporter
+from renpy.test.testast import BaseTestBlock, ControlFrame, Exit, Node, TestCase, TestHook, TestSuite
+from renpy.test.testfilter import ExecutionFilter
+from renpy.test.testsettings import _test, global_testsuite_name
+from renpy.test.types import HookType, NodeLocation, NodeState, RenpyTestTimeoutError
 
 initialized: bool = False
-global_testsuite_name = "global"
 
 reached_labels: set[str] = set()
 suite_stack: list[TestSuite] = []
 scope_stack: list[dict[str, Any]] = [{}]
+control_frame_stack: list[ControlFrame] = []
 
 testcases: dict[str, TestCase] = {}
 node_executor: "NodeExecutor"
 phase_controller: "TestPhaseController"
+
+global_test_suite: TestSuite | None = None
+"Caches the global test suite, once it's been set up."
+execution_filter: ExecutionFilter
+
+input_released: bool = False
+"True once player input has been given back after a run that finished with the game persisting."
 
 ################################################################################
 ## Public Methods
@@ -83,6 +90,13 @@ def execute() -> None:
 
     try:
         phase_controller.update()
+
+        if not phase_controller.is_running:
+            if not should_persist():
+                raise renpy.game.QuitException()
+
+            release_input()
+
     except renpy.game.QuitException as e:
         status = quit_handler()
         raise renpy.game.QuitException(status=status)
@@ -90,7 +104,41 @@ def execute() -> None:
     reached_labels.clear()
 
 
-def initialize(specified_test: str) -> None:
+def should_persist() -> bool:
+    """
+    Returns True if the game should keep running once the test run finishes, and False if it should quit. The
+    --persist and --nopersist options (or `_test.persist`) take precedence over `config.persist_after_tests`.
+    """
+
+    if _test.persist is not None:
+        return _test.persist
+
+    return bool(renpy.config.persist_after_tests)
+
+
+def release_input() -> None:
+    """
+    Gives mouse input back to the player once the test run has finished and the game persists. Runs only once.
+
+    Most of the lockout ends on its own, as the core loop only filters the player's mouse while `is_in_test()`
+    is True, and EndPhase stops overriding the mouse position. Window mouse enter and leave events are dropped
+    during tests, so whether the mouse is over the window is read again from SDL. Otherwise, a stale value would
+    make Ren'Py ignore where the player's mouse is.
+    """
+
+    global input_released
+
+    if input_released:
+        return
+
+    input_released = True
+
+    interface = renpy.display.interface
+    if interface is not None:
+        interface.mouse_focused = pygame.mouse.get_focused()
+
+
+def initialize(test_filter: ExecutionFilter) -> None:
     """
     Initializes the test execution system. This is called when the game starts, and
     sets up the testcases and the context stack.
@@ -99,23 +147,37 @@ def initialize(specified_test: str) -> None:
     global initialized
     global node_executor
     global phase_controller
+    global execution_filter
 
     if initialized:
         return
 
-    root = setup_global_test_suite()
+    on_reload()
+    execution_filter = test_filter
 
-    test_node = get_testcase_by_id(specified_test)
-    select_testcase(test_node)
+    root = setup_global_test_suite()
     process_only_flag()
-    update_suite_enabled_flag(root)
+    update_enable_flag()
     root.chain(None)
 
     testreporter.reporter.initialize_test_outcomes(root)
 
     node_executor = NodeExecutor(None)
     phase_controller = TestPhaseController(root)
+    # Disable vsync, to speed up testing.
+    renpy.config.gl_vsync = False
+    renpy.config.save_physical_size = False
+    renpy.display.interface.display_reset = True
+
     initialized = True
+
+
+def get_test_window_size() -> tuple[int, int] | None:
+    if initialized and not renpy.mobile:
+        return renpy.config.screen_width, renpy.config.screen_height
+
+    return None
+
 
 def has_default_testcase() -> bool:
     """
@@ -156,16 +218,39 @@ def push_scope_stack(new_scope: dict[str, Any]) -> None:
     scope_stack.append(updated_scope)
 
 
+def pop_control_frame(control_frame: ControlFrame | None = None) -> ControlFrame:
+    if not control_frame_stack:
+        raise RuntimeError("No control frames are currently active.")
+
+    if control_frame is None:
+        control_frame = control_frame_stack[-1]
+
+    if control_frame_stack[-1] is not control_frame:
+        raise RuntimeError("Attempted to pop a non-top control frame.")
+
+    rv = control_frame_stack.pop()
+    rv.on_end_execution()
+    return rv
+
+
+def push_control_frame(control_frame: ControlFrame) -> None:
+    control_frame_stack.append(control_frame)
+
+
 def quit_handler() -> int:
     """
     Handles the quit command and QuitException thrown by the test.
     Returns a status code that indicates whether the test passed or failed.
+
+    This is also called when the player quits a game that persisted after the run, so the status still reports
+    a failed run.
     """
 
-    if not is_in_test():
+    if not initialized:
         return 0
 
-    phase_controller.quit()
+    if is_in_test():
+        phase_controller.quit()
 
     if testreporter.reporter.has_failed:
         return 1
@@ -210,6 +295,7 @@ def scoped_exec(source: str, hide: bool = False, store: str = "store") -> None:
     """
 
     scope = renpy.test.testexecution.get_current_scope()
+    old_scope = dict(scope)
     old_keys = set(scope.keys())
     globals = renpy.python.store_dicts[store]
 
@@ -217,6 +303,7 @@ def scoped_exec(source: str, hide: bool = False, store: str = "store") -> None:
     renpy.python.py_exec_bytecode(dedent(source), hide, globals=globals, locals=scope)
 
     if hide:
+        scope_stack[-1] = old_scope
         return
 
     new_keys = set(scope.keys()) - old_keys
@@ -228,55 +315,64 @@ def scoped_exec(source: str, hide: bool = False, store: str = "store") -> None:
 ################################################################################
 ## Setup methods
 
+def evaluate_enabled_expressions() -> None:
+    """
+    Sets the enabled flag of each testcase with an `enabled` property by
+    evaluating its expression. This is done after init code has run, rather
+    than when the script is compiled, so the result reflects the current
+    platform and game files.
+    """
 
-def link_top_level_testcase_to_parent(node: TestCase) -> None:
+    for tc in testcases.values():
+        expr = getattr(tc, "enabled_expr", None)
+
+        if expr is None:
+            continue
+
+        tc.enabled = bool(scoped_eval(expr))
+
+        if tc.only and not tc.enabled:
+            raise ValueError(f"Test case '{tc.name}' must be enabled before setting 'only' to True.")
+
+
+def update_enable_flag() -> None:
     """
-    Links a top-level testcase (with a name that contains a dot) to its parent TestSuite.
+    Updates the enabled flag for all testcases based on the `only` flag
+    and the `enable_all` setting.
+
+    If any testcase has the `only` flag set, all other testcases that do not have
+    the `only` flag will be marked as skipped.
     """
-    if "." not in node.full_path:
+
+    if _test.enable_all:
+        for tc in testcases.values():
+            tc.enabled = True
         return
 
-    parent_name = node.full_path.rsplit(".", 1)[0]
-    parent_node = get_testcase_by_id(parent_name)
-    if not isinstance(parent_node, TestSuite):
-        raise TypeError(f'Parent node "{parent_name}" is not a TestSuite.')
-    parent_node.add(node)
-
-
-def add_child_testcases(parent: TestCase) -> None:
-    if not isinstance(parent, TestSuite):
-        return
-
-    for child in parent.subtests:
-        register_testcase(child, parent)
-
-
-def register_testcase(node: TestCase, parent: TestSuite | None = None) -> None:
+def register_testcase(node: TestCase) -> None:
     """
     Adds a testcase to the `testcases` dictionary. The name is a tuple of strings,
     and the node is the root node of the testcase.
     """
-
     ## NOTE: This is run every time the script is reloaded.
 
     if node.full_path in testcases:
         if testcases[node.full_path] != node:
+            found_testcase = testcases[node.full_path]
             raise KeyError(
-                f"The testcase {node.full_path!r} is defined twice, "
-                f"at File {testcases[node.full_path].filename}:{testcases[node.full_path].linenumber} "
+                f"The test {node.full_path!r} is defined twice, "
+                f"at File {found_testcase.filename}:{found_testcase.linenumber} "
                 f"and File {node.filename}:{node.linenumber}."
             )
         return
 
     testcases[node.full_path] = node
 
-    add_child_testcases(node)
-    if parent is None:
-        link_top_level_testcase_to_parent(node)
+    if not isinstance(node, TestSuite):
+        return
 
-
-global_test_suite: TestSuite | None = None
-"Caches the global test suite, once it's been set up."
+    for child in node.subtests:
+        register_testcase(child)
 
 
 def setup_global_test_suite() -> TestSuite:
@@ -298,7 +394,9 @@ def setup_global_test_suite() -> TestSuite:
     try:
         root = get_testcase_by_id(global_testsuite_name)
         if not isinstance(root, TestSuite):
-            raise ValueError(f"Root node for {global_testsuite_name!r} must be a TestSuite, got {type(root)}")
+            raise TypeError(
+                f"Root node for {global_testsuite_name!r} must be a TestSuite, got {type(root)}"
+            )
 
         for child in root_children:
             root.add(child)
@@ -309,6 +407,53 @@ def setup_global_test_suite() -> TestSuite:
     global_test_suite = root
 
     return root
+
+
+def collect_test_paths(test_filter: ExecutionFilter) -> list[str]:
+    """
+    Returns the parameterized paths of the test suites and test cases that `test_filter` matches, in the order a
+    test run would reach them, without running anything. This implements `test --list`.
+
+    Each parameter set of a test gets its own path, and a suite's path comes before those of its children. The
+    `enabled` and `only` flags are not consulted, so disabled tests are listed too. A leading "global." is removed,
+    as filters do not need it. Hooks are not listed.
+
+    The parameter indices of the tests are stepped through as a run would, and are reset afterward.
+    """
+
+    root = setup_global_test_suite()
+    rv: list[str] = []
+    visited: list[TestCase] = [root]
+
+    prefix = global_testsuite_name + "."
+
+    def visit(suite: TestSuite) -> None:
+        for test in suite.subtests:
+            visited.append(test)
+
+            for index in range(max(1, len(test.parameters))):
+                test.parameter_index = index
+
+                if not test_filter.matches(test):
+                    continue
+
+                path = test.current_full_parameterized_path
+                rv.append(path.removeprefix(prefix))
+
+                if isinstance(test, TestSuite):
+                    visit(test)
+
+            test.parameter_index = -1
+
+    try:
+        for index in range(max(1, len(root.parameters))):
+            root.parameter_index = index
+            visit(root)
+    finally:
+        for test in visited:
+            test.parameter_index = -1
+
+    return rv
 
 
 def get_testcase_by_id(id: str) -> TestCase:
@@ -362,35 +507,7 @@ def process_only_flag() -> None:
         enable_relatives(tc)
 
     for tc in testcases.values():
-        tc.enabled = tc in processed
-
-
-def select_testcase(node: TestCase) -> None:
-    id = node.full_path
-
-    if id == global_testsuite_name:
-        return
-
-    for tc in testcases.values():
-        if tc.full_path == id:
-            tc.only = True
-        else:
-            tc.only = False
-
-
-def update_suite_enabled_flag(node: TestSuite) -> None:
-    """
-    Updates the enabled flag for a TestSuite and its children based on the enable_all setting.
-    """
-    for child in node.subtests:
-        if isinstance(child, TestSuite):
-            update_suite_enabled_flag(child)
-        else:
-            child.enabled = _test.enable_all or child.enabled
-
-    is_child_enabled = any(child.enabled for child in node.subtests)
-    node.enabled = _test.enable_all or (node.enabled and is_child_enabled)
-
+        tc.enabled = tc.enabled and (tc in processed)
 
 ################################################################################
 ## NODE EXECUTOR
@@ -419,7 +536,10 @@ class NodeExecutor:
     "The previous state of the current node."
 
     old_loc: NodeLocation | None = None
-    "The previous location in the game script of the current node."
+    "The location of the previous game statement."
+
+    old_test_node_loc: int | None = None
+    "The location of the previous test node."
 
     last_state_change: float = 0.0
     "The last time the state changed."
@@ -438,6 +558,7 @@ class NodeExecutor:
         self.old_state = None
         self.old_loc = None
         self.last_state_change = renpy.display.core.get_time()
+        control_frame_stack.clear()
 
     def set_next_node(self, next: Node | None) -> None:
         self.next_node = next
@@ -481,10 +602,23 @@ class NodeExecutor:
             self.next_node = self.node.next
             self.move_to_next_node_if_possible()
             raise
+        except Exception as exc:
+            if self.dispatch_exception_to_control_frame(exc):
+                self.node_state = None
+                self.move_to_next_node_if_possible()
+                return
+            raise
 
         self.move_to_next_node_if_possible()
 
         self.check_for_timeout(now)
+
+    def dispatch_exception_to_control_frame(self, exc: Exception) -> bool:
+        for control_frame in reversed(control_frame_stack):
+            if control_frame.on_exception(exc):
+                return True
+
+        return False
 
     def move_to_next_node_if_possible(self) -> None:
         if self.node_state is not None:
@@ -512,13 +646,19 @@ class NodeExecutor:
             self.node.cleanup_after_error(self.node_state)
 
     def update_last_state_change(self, now):
-        loc = renpy.exports.get_filename_line()
+        game_stmt_loc = renpy.exports.get_filename_line()
+        test_node_loc = (self.node.filename, self.node.linenumber) if self.node else None
 
-        if (self.old_state != self.node_state) or (self.old_loc != loc):
+        if (
+            self.old_loc != game_stmt_loc
+            or self.old_test_node_loc != test_node_loc
+            or self.old_state != self.node_state
+        ):
             self.last_state_change = now
 
         self.old_state = self.node_state
-        self.old_loc = loc
+        self.old_test_node_loc = test_node_loc
+        self.old_loc = game_stmt_loc
 
     @property
     def done(self) -> bool:
@@ -535,6 +675,9 @@ class TestPhaseController:
     """
 
     def __init__(self, root_suite: TestSuite):
+        # The first pass uses the first parameter set, like a subtest in NextTestTransitionPhase.
+        root_suite.advance_to_next_parameter_set()
+
         self.active_phase: BaseExecutionPhase = StartPhase(root_suite)
         testreporter.reporter.test_run_start()
         self.active_phase.enter()
@@ -550,6 +693,8 @@ class TestPhaseController:
 
             while node_executor.done and node_executor.next_node is None:
                 next_phase = self.active_phase.update()
+                if next_phase is None:
+                    break
                 self.transition_to_new_phase(next_phase)
 
         except renpy.game.CONTROL_EXCEPTIONS:
@@ -634,7 +779,6 @@ class BaseExecutionPhase:
 
     def enter(self) -> None:
         """Called when entering this phase."""
-        pass
 
     def error(self, status: testreporter.OutcomeStatus) -> "BaseExecutionPhase | None":
         """
@@ -649,13 +793,12 @@ class BaseExecutionPhase:
 
         Runs only if node_executor has finished executing the provided nodes.
         """
-        pass
 
 
 class HookPhase(BaseExecutionPhase):
     def error(self, status):
         if not isinstance(self.block, TestHook):
-            raise RuntimeError("Block is not a TestHook.")
+            raise TypeError("Block is not a TestHook.")
 
         testreporter.reporter.test_hook_end(self.block, status, depth=len(suite_stack))
         self.block.increment_call_count()
@@ -748,13 +891,15 @@ class NextTestTransitionPhase(BaseExecutionPhase):
         if current_test is None:
             raise RuntimeError("No current test to run.")
 
-        if not current_test.enabled:
+        current_test.advance_to_next_parameter_set()
+        if current_test.has_all_parameters_been_processed:
+            suite_stack[-1].advance_to_next_subtest()
+            current_test.restart()
+            return None
+
+        if not current_test.enabled or not execution_filter.matches(current_test):
             testreporter.reporter.test_case_skipped(current_test)
-            current_test.advance_to_next_parameter_set()
-            if current_test.has_all_parameters_been_processed:
-                suite_stack[-1].advance_to_next_subtest()
-                current_test.restart()
-            return None  # NextTestTransitionPhase()
+            return None
 
         if isinstance(current_test, TestSuite):
             return BeforeTestSuitePhase()
@@ -822,7 +967,7 @@ class TestCasePhase(BaseExecutionPhase):
 
     def error(self, status) -> BaseExecutionPhase | None:
         if not isinstance(self.block, TestCase):
-            raise RuntimeError("Block is not a TestCase.")
+            raise TypeError("Block is not a TestCase.")
 
         testreporter.reporter.test_case_end(self.block, status, depth=len(suite_stack))
         return self.update()
@@ -835,23 +980,8 @@ class TestCasePhase(BaseExecutionPhase):
 class AfterTestCasePhase(HookLoopPhase):
     def __init__(self):
         self.hook_type = HookType.AFTER_TESTCASE
-        self.next_phase = TestCaseParameterCyclePhase
+        self.next_phase = NextTestTransitionPhase
         self.reverse = True
-
-
-class TestCaseParameterCyclePhase(BaseExecutionPhase):
-    def update(self) -> BaseExecutionPhase | None:
-        current_test = suite_stack[-1].current_test
-        if not isinstance(current_test, TestCase):
-            raise RuntimeError(f"Expecting TestCase, got {type(current_test)}.")
-
-        current_test.advance_to_next_parameter_set()
-
-        if current_test.has_all_parameters_been_processed:
-            suite_stack[-1].advance_to_next_subtest()
-            current_test.restart()
-            return NextTestTransitionPhase()
-        return BeforeTestCasePhase()
 
 
 class SuiteTeardownPhase(HookPhase):
@@ -887,23 +1017,8 @@ class RemoveSubSuitePhase(BaseExecutionPhase):
 class AfterTestSuitePhase(HookLoopPhase):
     def __init__(self):
         self.hook_type = HookType.AFTER_TESTSUITE
-        self.next_phase = TestSuiteParameterCyclePhase
+        self.next_phase = NextTestTransitionPhase
         self.reverse = True
-
-
-class TestSuiteParameterCyclePhase(BaseExecutionPhase):
-    def update(self) -> BaseExecutionPhase | None:
-        current_test = suite_stack[-1].current_test
-        if not isinstance(current_test, TestSuite):
-            raise RuntimeError(f"Expecting TestSuite, got {type(current_test)}.")
-
-        current_test.advance_to_next_parameter_set()
-
-        if current_test.has_all_parameters_been_processed:
-            suite_stack[-1].advance_to_next_subtest()
-            current_test.restart()
-            return NextTestTransitionPhase()
-        return BeforeTestSuitePhase()
 
 
 class GlobalParameterCyclePhase(BaseExecutionPhase):
@@ -916,107 +1031,3 @@ class GlobalParameterCyclePhase(BaseExecutionPhase):
             return EndPhase()
 
         return StartPhase(root)
-
-
-def test_command() -> bool:
-    """
-    The dialogue command. This updates dialogue.txt, a file giving all the dialogue
-    in the game.
-    """
-
-    ## NOTE: This command gets called after the game finishes and returns to the main menu
-    if initialized:
-        return True
-
-    ap = renpy.arguments.ArgumentParser(description="Run a Ren'Py test case or suite.")
-
-    ap.add_argument(
-        "testcase",
-        help=f"Name of the test case or suite to run (default: {global_testsuite_name}).",
-        nargs="?",
-        type=str,
-        default=global_testsuite_name,
-    )
-
-    group = ap.add_argument_group(title="Test Execution")
-    group.add_argument(
-        "--enable-all",
-        dest="_test.enable_all",
-        action="store_true",
-        default=False,
-        help="Run all test cases and test suites, even if they are disabled. "
-        "Does not work if a specific test case or suite is specified.",
-    )
-    group.add_argument(
-        "--overwrite-screenshots",
-        dest="_test.overwrite_screenshots",
-        action="store_true",
-        default=False,
-        help="Replace existing screenshots when a screenshot is taken during tests.",
-    )
-
-    group = ap.add_argument_group(title="Console Reporting")
-    group.add_argument(
-        "--hide-header",
-        dest="_test.report.hide_header",
-        action="store_true",
-        default=False,
-        help="Disable header at start of run",
-    )
-    group.add_argument(
-        "--hide-execution",
-        dest="_test.report.hide_execution",
-        action="store",
-        choices=["no", "hooks", "testcases", "all"],
-        default="hooks",
-        help="Hide test execution output. 'hooks' hides hooks, 'testcases' hides test cases and hooks, and 'all' hides everything including test suites.",
-    )
-    group.add_argument(
-        "--hide-summary",
-        dest="_test.report.hide_summary",
-        action="store_true",
-        default=False,
-        help="Disable summary",
-    )
-    group.add_argument(
-        "--report-detailed",
-        dest="_test.report.report_detailed",
-        action="store_true",
-        default=False,
-        help="Show detailed information about each test during the run.",
-    )
-    group.add_argument(
-        "--report-skipped",
-        dest="_test.report.report_skipped",
-        action="store_true",
-        default=False,
-        help="Show information about skipped tests (use with --report-detailed).",
-    )
-
-    args = ap.parse_args()
-
-    for key, value in vars(args).items():
-        key_parts = key.split(".")
-
-        if key_parts[0] != "_test":
-            continue
-        obj = _test
-
-        for part in key_parts[1:-1]:
-            obj = getattr(obj, part)
-
-        if hasattr(obj, key_parts[-1]):
-            setattr(obj, key_parts[-1], value)
-        else:
-            raise AttributeError(f"Unknown test setting: {key}")
-
-    testreporter.reporter.add_reporter(testreporter.ConsoleReporter())
-    initialize(args.testcase)
-
-    # Disable vsync, to speed up testing.
-    renpy.config.gl_vsync = False
-
-    return True
-
-
-renpy.arguments.register_command("test", test_command, uses_display=True)

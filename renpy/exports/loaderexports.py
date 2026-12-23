@@ -19,9 +19,6 @@
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-from __future__ import division, absolute_import, with_statement, print_function, unicode_literals  # type: ignore
-from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, round, str, tobytes, unicode  # *
-
 import io
 import sys
 
@@ -41,7 +38,11 @@ def loadable(filename, directory=None, tl=True):
     `directory`
         If not None, a directory to search in if the file is not found
         in the game directory. This will be prepended to filename, and
-        the search tried again.
+        the search tried again. The special names "audio", "images", and
+        "fonts" search the directories given in :var:`config.special_directory_map`,
+        and "audio" and "images" also search :var:`config.audio_directories` and
+        :var:`config.image_directories`, respectively, unless
+        :var:`config.add_to_special_directories` is False.
     `tl`
         If True, a translation subdirectory will be considered as well.
     """
@@ -90,7 +91,11 @@ def open_file(fn, encoding=None, directory=None):
     `directory`
         If not None, a directory to search in if the file is not found
         in the game directory. This will be prepended to filename, and
-        the search tried again.
+        the search tried again. The special names "audio", "images", and
+        "fonts" search the directories given in :var:`config.special_directory_map`,
+        and "audio" and "images" also search :var:`config.audio_directories` and
+        :var:`config.image_directories`, respectively, unless
+        :var:`config.add_to_special_directories` is False.
 
     This returns an io.BufferedReader object if encoding is None, and an
     io.TextIOWrapper object if encoding is not None.
@@ -156,7 +161,7 @@ def list_files(common=False):
 
 
 @renpy_pure
-def fsencode(s, force=False):  # type: (str, bool) -> str
+def fsencode(s: str | bytes, force: bool = False) -> str | bytes:
     """
     :doc: file_rare
     :name: renpy.fsencode
@@ -170,12 +175,11 @@ def fsencode(s, force=False):  # type: (str, bool) -> str
     if not isinstance(s, str):
         return s
 
-    fsencoding = sys.getfilesystemencoding() or "utf-8"
-    return s.encode(fsencoding)  # type: ignore
+    return s.encode(sys.getfilesystemencoding())
 
 
 @renpy_pure
-def fsdecode(s):  # type: (bytes|str) -> str
+def fsdecode(s: str | bytes) -> str:
     """
     :doc: file_rare
     :name: renpy.fsdecode
@@ -186,8 +190,7 @@ def fsdecode(s):  # type: (bytes|str) -> str
     if isinstance(s, str):
         return s
 
-    fsencoding = sys.getfilesystemencoding() or "utf-8"
-    return s.decode(fsencoding)  # type: ignore
+    return s.decode(sys.getfilesystemencoding())
 
 
 def munge(name, filename=None):

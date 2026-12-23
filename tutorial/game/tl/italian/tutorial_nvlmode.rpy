@@ -104,4 +104,3 @@ translate italian strings:
     # game/tutorial_nvlmode.rpy:61
     old "No."
     new "No."
-

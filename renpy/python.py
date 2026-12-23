@@ -23,37 +23,31 @@
 # contained within the script file. It also handles rolling back the
 # game state to some time in the past.
 
-from __future__ import division, absolute_import, with_statement, print_function, unicode_literals
-from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, round, str, tobytes, unicode  # *
-
-from typing import Optional, Any
-import contextlib
-
-# Import the python ast module, not ours.
-import ast
-
 # Import the future module itself.
 import __future__
 
+# Import the python ast module, not ours.
+import ast
 import collections
-import marshal
-import random
-import weakref
-import re
-import sys
-import time
-import io
-import types
+import contextlib
 import copyreg
-import functools
+import importlib.util
+import marshal
+import os
+import sys
+import types
 import warnings
+import weakref
+import zlib
+from typing import Any, Final, Literal
 
 import renpy
-
-from renpy.astsupport import hash32
+from renpy.astsupport import hash64
+from renpy.compat.pickle import dumps, loads
+from renpy.pydict import DictItems, find_changes
 
 # Import these for pickle-compatibility.
-from renpy.revertable import (
+from renpy.revertable import (  # noqa: F401
     CompressedList,
     DetRandom,
     RevertableDict,
@@ -64,20 +58,18 @@ from renpy.revertable import (
     revertable_range,
     revertable_sorted,
 )
-
-from renpy.rollback import (
-    deleted,
-    StoreDeleted,
+from renpy.rollback import (  # noqa: F401
     AlwaysRollback,
     NoRollback,
-    SlottedNoRollback,
-    rng,
-    reached,
-    reached_vars,
     Rollback,
     RollbackLog,
+    SlottedNoRollback,
+    StoreDeleted,
+    deleted,
+    reached,
+    reached_vars,
+    rng,
 )
-
 
 ##############################################################################
 # Code that implements the store.
@@ -109,9 +101,6 @@ class StoreModule(object):
 
 def get_store_module(name):
     return sys.modules[name]
-
-
-from renpy.pydict import DictItems, find_changes
 
 
 class StoreDict(dict):
@@ -314,7 +303,7 @@ class StoreBackup:
             self.restore_one(k)
 
 
-clean_store_backup = None  # type: Optional[StoreBackup]
+clean_store_backup: StoreBackup | None = None
 
 
 def make_clean_stores():
@@ -336,7 +325,7 @@ def clean_stores():
     Revert the store to the clean copy.
     """
 
-    clean_store_backup.restore()  # type: ignore
+    clean_store_backup.restore()
 
 
 def clean_store(name):
@@ -347,7 +336,7 @@ def clean_store(name):
     if not name.startswith("store."):
         name = "store." + name
 
-    clean_store_backup.restore_one(name)  # type: ignore
+    clean_store_backup.restore_one(name)
 
 
 def reset_store_changes(name):
@@ -373,7 +362,6 @@ def mark_changed(name: str, variable: str):
 
 
 # Code that replaces literals will calls to magic constructors.
-
 class LoadedVariables(ast.NodeVisitor):
     """
     This is used to implement find_loaded_variables.
@@ -739,7 +727,7 @@ class WrapNode(ast.NodeTransformer):
         if not names:
             return node
 
-        rv = [node]
+        rv: list[ast.AST] = [node]
 
         args = []
 
@@ -785,53 +773,13 @@ _execute_python_hide()
     tree.body = hide.body
 
 
-unicode_re = re.compile(r"[\u0080-\uffff]")
-
-
-def unicode_sub(m):
-    """
-    If the string s contains a unicode character, make it into a
-    unicode string.
-    """
-
-    s = m.group(0)
-
-    if not unicode_re.search(s):
-        return s
-
-    prefix = m.group(1)
-    sep = m.group(2)
-    body = m.group(3)
-
-    if "u" not in prefix and "U" not in prefix:
-        prefix = "u" + prefix
-
-    rv = prefix + sep + body + sep
-
-    return rv
-
-
-string_re = re.compile(r'([uU]?[rR]?)("""|"|\'\'\'|\')((\\.|.)*?)\2')
-
-
-def escape_unicode(s):
-    if unicode_re.search(s):
-        s = string_re.sub(unicode_sub, s)
-
-    return s
-
-
-# A list of warnings that were issued during compilation.
-compile_warnings = []
-
-
 @contextlib.contextmanager
 def save_warnings():
     """
     A context manager that captures warnings issued during compilation.
     """
 
-    pending_warnings = []
+    pending_warnings: list[tuple[str, int, str]] = []
 
     def showwarning(message, category, filename, lineno, file=None, line=None):
         pending_warnings.append((filename, lineno, warnings.formatwarning(message, category, filename, lineno, line)))
@@ -841,32 +789,186 @@ def save_warnings():
     try:
         warnings.showwarning = showwarning
 
-        yield
-
-        compile_warnings.extend(pending_warnings)
+        yield pending_warnings
 
     finally:
         warnings.showwarning = old
 
 
-# Flags used by py_compile.
-old_compile_flags = __future__.nested_scopes.compiler_flag | __future__.with_statement.compiler_flag
+type CompileMode = Literal["eval", "exec", "hide"]
 
-new_compile_flags = (
-    old_compile_flags
-    | __future__.absolute_import.compiler_flag
-    | __future__.print_function.compiler_flag
-    | __future__.unicode_literals.compiler_flag
-)
+
+class CompileCache:
+    """
+    This class holds the cache for the results of py_compile.
+
+    This has two levels of cache:
+    - The first level is a cache from cache key to the bytecode.
+    - The second level is a cache from cache key to marshaled bytecode.
+
+    Second level cache is stored in bytecode.rpyb file, while the first level
+    cache is computed from the second level cache for each run.
+
+    Futhermore, each cache is also split into old and new generations that are
+    swapped every utter_restart.
+    """
+
+    BYTECODE_VERSION = 1
+    "The version of the bytecode cache."
+
+    OLD_BYTECODE_FILE: Final = "cache/bytecode.rpyb"
+    "The name of bytecode cache file before Ren'Py 8."
+
+    BYTECODE_FILE: Final = f"cache/bytecode-{sys.version_info.major}{sys.version_info.minor}.rpyb"
+    "The name of bytecode cache file used to store the bytecode cache."
+
+    # Change this to force a recompile of Python when required.
+    MAGIC_NUMBER: Final = importlib.util.MAGIC_NUMBER + b"_2026-08-30"
+    "Magic number used to invalidate the bytecode cache that is invalid for the current version of Ren'Py."
+
+    type ItemKey = tuple[
+        int,  # hashcode
+        int,  # lineno
+        str,  # filename
+        CompileMode,  # mode
+        int,  # flags
+        int,  # column
+    ]
+
+    type CacheKey = tuple[
+        int,  # hashcode
+        int,  # lineno
+        str,  # filename
+        CompileMode,  # mode
+        bytes,  # MAGIC_NUMBER
+        int,  # flags
+        int,  # column
+    ]
+
+    type WarningsKey = tuple[Literal["warnings"], CacheKey]
+
+    type LiteralValue = tuple[Literal["literal"], Any]
+
+    def __init__(self):
+        self.old_compile_cache: dict[CompileCache.CacheKey, types.CodeType | CompileCache.LiteralValue] = {}
+        self.new_compile_cache: dict[CompileCache.CacheKey, types.CodeType | CompileCache.LiteralValue] = {}
+
+        self.old_bytecode_cache: dict[CompileCache.CacheKey, bytes] = {}
+        self.new_bytecode_cache: dict[CompileCache.CacheKey, bytes] = {}
+
+        self.warnings: dict[CompileCache.WarningsKey, list[tuple[str, int, str]]] = {}
+        "A map of warnings key to a list of (filename, linenumber, warning) tuples generated for that key."
+
+        self.bytecode_dirty = False
+        "True if bytecode has been modified and needs to be saved."
+
+    def load(self):
+        """
+        Loads the bytecode cache.
+        """
+
+        if renpy.game.args.compile_python:
+            return
+
+        try:
+            with renpy.loader.load(CompileCache.BYTECODE_FILE) as f:
+                version, cache = loads(zlib.decompress(f.read()))
+                if version == CompileCache.BYTECODE_VERSION:
+                    self.old_bytecode_cache = {k: v for k, v in cache.items() if k[0] != "warnings"}
+                    self.warnings = {k: v for k, v in cache.items() if k[0] == "warnings"}
+        except Exception:
+            pass
+
+    def save(self):
+        """
+        Saves the bytecode cache.
+
+        Also drops warnings whose code was not compiled or loaded during this run, so warnings for code that
+        has been changed or removed are neither saved nor reported by lint.
+        """
+
+        self.warnings = {k: v for k, v in self.warnings.items() if k[1] in self.new_bytecode_cache}
+
+        if renpy.macapp:
+            return
+
+        if not self.bytecode_dirty:
+            return
+
+        try:
+            fn = renpy.loader.get_path(CompileCache.BYTECODE_FILE)
+
+            with open(fn, "wb") as f:
+                data = (
+                    CompileCache.BYTECODE_VERSION,
+                    self.new_bytecode_cache | self.warnings,
+                )
+                f.write(zlib.compress(dumps(data), 3))
+        except Exception:
+            pass
+
+        fn = renpy.loader.get_path(CompileCache.OLD_BYTECODE_FILE)
+        try:
+            os.unlink(fn)
+        except Exception:
+            pass
+
+    def reload(self):
+        self.old_compile_cache = self.new_compile_cache
+        self.new_compile_cache = {}
+
+        self.old_bytecode_cache = self.new_bytecode_cache
+        self.new_bytecode_cache = {}
+
+        self.bytecode_dirty = True
+
+    def get(self, item_key: ItemKey) -> types.CodeType | LiteralValue | None:
+        hashcode, lineno, filename, mode, flags, column = item_key
+        key = (hashcode, lineno, filename, mode, CompileCache.MAGIC_NUMBER, flags, column)
+
+        if rv := self.new_compile_cache.get(key):
+            return rv
+
+        if rv := self.old_compile_cache.get(key):
+            self.new_compile_cache[key] = rv
+
+            if key not in self.new_bytecode_cache:
+                self.new_bytecode_cache[key] = marshal.dumps(rv)
+
+            return rv
+
+        if bytecode := self.old_bytecode_cache.get(key):
+            try:
+                rv = marshal.loads(bytecode)
+                self.new_compile_cache[key] = rv
+                self.new_bytecode_cache[key] = bytecode
+
+                return rv
+            except Exception:
+                pass
+
+        return None
+
+    def put(
+        self,
+        item_key: ItemKey,
+        value: types.CodeType | LiteralValue,
+        warnings: list[tuple[str, int, str]],
+    ):
+        hashcode, lineno, filename, mode, flags, column = item_key
+        key = (hashcode, lineno, filename, mode, CompileCache.MAGIC_NUMBER, flags, column)
+
+        self.new_compile_cache[key] = value
+        self.new_bytecode_cache[key] = marshal.dumps(value)
+        if warnings:
+            self.warnings["warnings", key] = warnings
+        self.bytecode_dirty = True
+
+
+compile_cache = CompileCache()
 
 # A set of __future__ flag overrides for each file.
 file_compiler_flags = collections.defaultdict(int)
-
-# A cache for the results of py_compile.
-py_compile_cache = {}
-
-# An old version of the same, that's preserved across reloads.
-old_py_compile_cache = {}
 
 
 class LocationFixer:
@@ -902,7 +1004,7 @@ class LocationFixer:
 
         self.fix(node, 1 + line_delta, first_line_col_delta)
 
-    def fix(self, node: ast.stmt, lineno: int, col_offset: int):
+    def fix(self, node: Any, lineno: int, col_offset: int):
         # Not all nodes have location attributes, e.g. expr_context.
         # But it's either none of them, or all 4 of them.
         if "lineno" not in node._attributes:
@@ -943,97 +1045,9 @@ class LocationFixer:
 
             # Not all children may have end location attributes.
             if "lineno" in c._attributes:
-                if end < (c_end := (c.end_lineno, c.end_col_offset)):
-                    end = c_end
+                end = max(end, (c.end_lineno, c.end_col_offset))  # type: ignore
 
         node.end_lineno, node.end_col_offset = end
-
-
-def quote_eval(s):
-    """
-    Quotes a string for `eval`. This is necessary when it's in certain places,
-    like as part of an argument string. We need to stick a single backslash
-    at the end of lines that don't have it already, and that aren't in triple-quoted strings.
-    """
-
-    # No newlines! No problem.
-    if "\n" not in s:
-        return s
-
-    # Characters being added to the string.
-    rv = []
-
-    # Pad out the string, so we don't have to deal with quotes at the end.
-    s += "\0\0"
-
-    len_s = len(s)
-
-    # The index into the string.
-    i = 0
-
-    # Special characters, that aren't just copied into the string.
-    special = "\0\\'\"\n"
-
-    # The string currently being processed.
-    string = None
-
-    while i < len_s:
-        c = s[i]
-
-        # Non-special characters.
-        if c not in special:
-            start = i
-
-            while True:
-                i += 1
-                if s[i] in special:
-                    break
-
-            rv.append(s[start:i])
-            continue
-
-        # Null.
-        if c == "\0":
-            rv.append(c)
-            i += 1
-            continue
-
-        # Any escaped character passes.
-        if c == "\\":
-            rv.append(s[i : i + 2])
-            i += 2
-            continue
-
-        # String delimiters.
-        if c in "'\"":
-            if ((string is None) or (len(string) == 3)) and (s[i + 1] == c) and (s[i + 2] == c):
-                delim = c + c + c
-            else:
-                delim = c
-
-            if (string is not None) and (delim == string):
-                string = None
-            elif string is None:
-                string = delim
-
-            rv.append(delim)
-            i += len(delim)
-
-            continue
-
-        # Newline.
-        if c == "\n":
-            if string is None:
-                rv.append("\\")
-
-            rv.append("\n")
-            i += 1
-            continue
-
-        raise Exception("Unknown character {} (can't happen)".format(c))
-
-    # Since the last 2 characters are \0, those characters need to be stripped.
-    return "".join(rv[:-2])
 
 
 IMMUTABLE_TYPES = (int, float, str, bool, bytes, type(None), complex)
@@ -1053,7 +1067,17 @@ def is_immutable_value(v):
     return False
 
 
-def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=True, py=None, hashcode=None, column=0):
+def py_compile(
+    source: "str | bytes | ast.Module",
+    mode: CompileMode,
+    filename: str = "<none>",
+    lineno: int = 1,
+    ast_node: bool = False,
+    cache: bool = True,
+    py: None = None,
+    hashcode: int | None = None,
+    column: int = 0,
+):
     """
     Compiles the given source code using the supplied codegenerator.
     Lists, List Comprehensions, and Dictionaries are wrapped when
@@ -1081,7 +1105,13 @@ def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=
     `column`
         A column offset to add to the column numbers of the source.
     """
-    global compile_warnings
+
+    if isinstance(source, ast.Module):
+        return compile(source, filename, mode)
+    elif isinstance(source, bytes):
+        source = source.decode("utf-8")
+    elif not isinstance(source, str):
+        raise TypeError("source must be a string, renpy.ast.PyExpr, or ast.Module")
 
     first_line_column_delta = column
     rest_line_column_delta = column
@@ -1089,10 +1119,7 @@ def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=
     if ast_node:
         cache = False
 
-    if isinstance(source, ast.Module):
-        return compile(source, filename, mode)
-
-    elif isinstance(source, renpy.ast.PyExpr):
+    if isinstance(source, renpy.ast.PyExpr):
         filename = source.filename
         lineno = source.linenumber
         hashcode = source.hashcode
@@ -1100,83 +1127,47 @@ def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=
         first_line_column_delta = source.column
         rest_line_column_delta = 0
 
-        if py is None:
-            py = source.py
-
-    elif hashcode is None:
-        hashcode = hash32(source)
-
-    if py is None:
-        py = 3
-
-    # This determines if the lines are indented. If so, we adjust the
-    # ast to match.
-    indented = source and (source[0] == " ") and (mode != "eval")
-
-    if indented:
-        lineno -= 1
-        source = "if True:\n" + source
+    if hashcode is None:
+        # PyExpr uses hash32, but when filename and line number are not
+        # available, e.g. py_eval call, the probability of hash collisions
+        # is high enough to warrant using a wider hash function.
+        hashcode = hash64(source)
 
     flags = file_compiler_flags.get(filename, 0)
 
     if renpy.config.future_annotations:
         flags |= __future__.annotations.compiler_flag
 
-    if cache:
-        key = (hashcode, lineno, filename, mode, renpy.script.PYC_MAGIC, flags, column)
-        warnings_key = ("warnings", key)
+    key: CompileCache.ItemKey = (hashcode, lineno, filename, mode, flags, column)
+    if cache and (rv := compile_cache.get(key)):
+        return rv
 
-        rv = py_compile_cache.get(key, None)
-        if rv is not None:
-            return rv
+    # This determines if the lines are indented. If so, we adjust the ast to match.
+    # This is needed because parsed code could keep the indentation and as is
+    # it would raise an IndentationError when compiled.
+    if indented := mode != "eval" and source.startswith(" "):
+        lineno -= 1
+        source = f"if True:\n{source}"
 
-        rv = old_py_compile_cache.get(key, None)
-        if rv is not None:
-            py_compile_cache[key] = rv
-
-            return rv
-
-        bytecode = renpy.game.script.bytecode_oldcache.get(key, None)
-
-        if bytecode is not None:
-            try:
-                rv = marshal.loads(bytecode)
-                py_compile_cache[key] = rv
-
-                renpy.game.script.bytecode_newcache[key] = bytecode
-
-                if warnings_key in renpy.game.script.bytecode_oldcache:
-                    renpy.game.script.bytecode_newcache[warnings_key] = renpy.game.script.bytecode_oldcache[
-                        warnings_key
-                    ]
-
-                return rv
-
-            except Exception:
-                pass
-
-    else:
-        warnings_key = None
-        key = None
-
-    source = str(source)
-    source = source.replace("\r", "")
+    # In eval mode we need to add explicit line joining so things like
+    # foo(param=1 +
+    # 2)
+    # works.
+    elif mode == "eval" and "\n" in source and source.strip():
+        lineno -= 1
+        source = f"(\n{source}\n)"
 
     if mode == "eval" and not ast_node:
         # If possible, compute the value of immutable literals.
         try:
-            rv = ast.literal_eval(source)
-            if is_immutable_value(rv):
-                rv = ("literal", rv)
-                py_compile_cache[key] = rv
-                renpy.game.script.bytecode_newcache[key] = marshal.dumps(rv)
-
-                return rv
-
+            with save_warnings() as warnings:
+                rv = ast.literal_eval(source)
+                if is_immutable_value(rv):
+                    rv = ("literal", rv)
+                    compile_cache.put(key, rv, warnings)
+                    return rv
         except Exception:
             pass
-
-        source = quote_eval(source)
 
     line_offset = lineno - 1
 
@@ -1188,7 +1179,7 @@ def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=
 
         tree: Any = None
 
-        with save_warnings():
+        with save_warnings() as warnings:
             try:
                 tree = compile(source, filename, py_mode, ast.PyCF_ONLY_AST | flags, True)
 
@@ -1204,24 +1195,28 @@ def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=
                 if not handled:
                     raise
 
-        # If the body is indented, it's wrapped in an "if True:" statement, which needs to be eliminated.
-        if indented:
-            tree.body = tree.body[0].body
+            # If the body is indented, it's wrapped in an "if True:" statement, which needs to be eliminated.
+            if indented:
+                tree.body = tree.body[0].body
 
-        tree = wrap_node.visit(tree)
+            tree = wrap_node.visit(tree)
 
-        if mode == "hide":
-            wrap_hide(tree)
+            if mode == "hide":
+                wrap_hide(tree)
 
-        LocationFixer(tree, lineno - 1, first_line_column_delta, rest_line_column_delta)
+            LocationFixer(
+                tree,
+                lineno - 1,
+                first_line_column_delta,
+                rest_line_column_delta,
+            )
 
-        line_offset = 0
+            line_offset = 0
 
-        if ast_node:
-            return tree.body
+            if ast_node:
+                return tree.body
 
-        rv: Any = None
-        with save_warnings():
+            rv: Any = None
             try:
                 rv = compile(tree, filename, py_mode, flags, True)
             except SyntaxError:
@@ -1238,21 +1233,12 @@ def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=
                     raise
 
         if cache:
-            py_compile_cache[key] = rv
-
-            renpy.game.script.bytecode_newcache[key] = marshal.dumps(rv)
-
-            if compile_warnings:
-                renpy.game.script.bytecode_newcache[warnings_key] = compile_warnings
-                compile_warnings = []
-
-            renpy.game.script.bytecode_dirty = True
+            compile_cache.put(key, rv, warnings)
 
         return rv
 
     except SyntaxError as e:
         try:
-            # e.text = # renpy.lexer.get_line_text(e.filename, e.lineno)
             e.text = source.splitlines()[e.lineno - 1]
         except Exception:
             pass
@@ -1260,7 +1246,7 @@ def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=
         if e.lineno is not None:
             e.lineno += line_offset
 
-        raise e
+        raise
 
 
 def py_exec_bytecode(bytecode, hide=False, globals=None, locals=None, store="store"):
@@ -1374,4 +1360,8 @@ def construct_None(*args):
     return None
 
 
-copyreg.pickle(weakref.ReferenceType, lambda r: (construct_None, tuple()))
+def pickle_weakref(r):
+    return (construct_None, ())
+
+
+copyreg.pickle(weakref.ReferenceType, pickle_weakref)

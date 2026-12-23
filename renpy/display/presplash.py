@@ -72,7 +72,7 @@ class ProgressBar(object):
 
 
 def find_file(base_name, root):
-    allowed_exts = [".png", ".jpg"]
+    allowed_exts = [".png", ".jpg", ".webp", ".avif"]
     for ext in allowed_exts:
         fn = os.path.join(root, base_name + ext)
         if os.path.exists(fn):
@@ -114,7 +114,7 @@ def start(basedir, gamedir):
 
     global window
 
-    bounds = pygame.display.get_display_bounds(0)
+    bounds = pygame.display.get_display_bounds()[0]
 
     sw, sh = presplash.get_size()
     x = bounds[0] + bounds[2] // 2 - sw // 2
@@ -128,9 +128,7 @@ def start(basedir, gamedir):
     if isinstance(shape, ProgressBar):
         shape = shape.background
 
-    window = pygame.display.Window(
-        sys.argv[0], (sw, sh), flags=pygame.WINDOW_BORDERLESS, pos=(x, y), shape=shape
-    )
+    window = pygame.display.Window(sys.argv[0], (sw, sh), flags=pygame.WINDOW_BORDERLESS, pos=(x, y), shape=shape)
 
     if foreground_fn and background_fn:
         presplash.convert_alpha(window.get_surface())
@@ -198,9 +196,6 @@ def end():
     global done
 
     done = True
-
-    if renpy.emscripten:
-        emscripten.run_script(r"""presplashEnd();""")
 
     if window is None:
         return

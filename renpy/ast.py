@@ -72,6 +72,7 @@ EARLY_CONFIG = {
     "munge_in_strings",
     "interface_layer",
     "persistent_callback",
+    "init_exception_ignore",
 }
 
 
@@ -634,6 +635,29 @@ tuple[tuple[str, ...], list[str], str | None]
 """
 
 
+def get_imspec_tag(imspec: ImspecType) -> str | None:
+    """
+    Returns the tag of the given imspec, or None if it doesn't have one.
+    """
+
+    if len(imspec) == 7:
+        name, expression, tag, at_expr_list, layer, _zorder, _behind = imspec
+
+    elif len(imspec) == 6:
+        name, expression, tag, at_expr_list, layer, _zorder = imspec
+
+    else:
+        name, at_expr_list, layer = imspec
+        tag = None
+        expression = None
+
+    rv = tag or name
+    if isinstance(rv, tuple):
+        return rv[0]
+    else:
+        return rv
+
+
 def predict_imspec(imspec: ImspecType, scene=False, atl: "renpy.atl.RawBlock | None" = None):
     """
     Call this to use the given callback to predict the image named
@@ -851,6 +875,7 @@ def get_reachable_nodes(
 
 
 class Say(Node):
+    warp = True
     who: str | None
     who_fast: bool
     what: str
@@ -951,9 +976,12 @@ class Say(Node):
 
         try:
             renpy.game.context().say_attributes = self.attributes
-            renpy.game.context().temporary_attributes = self.temporary_attributes
+            renpy.game.context().temporary_attributes = None if renpy.warp.warping else self.temporary_attributes
 
             who = eval_who(self.who, self.who_fast)
+
+            if renpy.warp.warping and not renpy.exports.can_warp_say(who):
+                return
 
             stmt_name: str = "say"
             if who is not None:
@@ -990,7 +1018,8 @@ class Say(Node):
                 renpy.store._last_say_args = args
                 renpy.store._last_say_kwargs = kwargs
 
-            say_menu_with(self.with_, renpy.game.interface.set_transition)
+            if not renpy.warp.warping:
+                say_menu_with(self.with_, renpy.game.interface.set_transition)
             renpy.exports.say(who, what, *args, **kwargs)
 
         finally:
@@ -1044,7 +1073,15 @@ class Say(Node):
             pass
 
         if self.interact:
-            renpy.exports.scry_say(who, self.what, rv)
+            what = self.what
+
+            if renpy.config.say_menu_text_filter:
+                what = renpy.config.say_menu_text_filter(what)
+
+            for f in renpy.config.say_menu_text_filters:
+                what = f(what)
+
+            renpy.exports.scry_say(who, what, rv)
         else:
             rv.interacts = False
             rv.extend_text = DoesNotExtend
@@ -1481,7 +1518,19 @@ class Scene(Node):
         next_node(self.next)
         statement_name("scene")
 
-        renpy.config.scene(self.layer)
+        if self.imspec:
+            tag = get_imspec_tag(self.imspec)
+        else:
+            tag = None
+
+        scene = renpy.config.scene
+
+        # A config.scene written before the tag parameter was added doesn't accept it, so only pass tag to a
+        # replacement function that does. The default always accepts it.
+        if scene is not renpy.exports.scene and not renpy.object.takes_keyword(scene, "tag"):
+            scene(self.layer)
+        else:
+            scene(self.layer, tag=tag)
 
         if self.imspec:
             show_imspec(self.imspec, atl=getattr(self, "atl", None))
@@ -1559,7 +1608,7 @@ class Hide(Node):
 
 
 class With(Node):
-    expr: str
+    expr: str | None = None
     paired: str | None = None
 
     def __init__(self, loc, expr, paired=None):
@@ -1572,13 +1621,21 @@ class With(Node):
         self.paired = paired
 
     def diff_info(self):
+        # Older .rpyc files store `with None` as the expression "None", so treat it the same as None to keep
+        # node names stable when merging with them.
+        if self.expr is None:
+            return (With, "None")
+
         return (With, self.expr)
 
     def execute(self):
         next_node(self.next)
         statement_name("with")
 
-        trans = renpy.python.py_eval(self.expr)
+        if self.expr is not None:
+            trans = renpy.python.py_eval(self.expr)
+        else:
+            trans = None
 
         if self.paired is not None:
             paired = renpy.python.py_eval(self.paired)
@@ -1589,7 +1646,10 @@ class With(Node):
 
     def predict(self):
         try:
-            trans = renpy.python.py_eval(self.expr)
+            if self.expr is not None:
+                trans = renpy.python.py_eval(self.expr)
+            else:
+                trans = None
 
             if trans:
                 renpy.display.predict.displayable(trans(old_widget=None, new_widget=None))
@@ -1790,11 +1850,12 @@ class Menu(Node):
         item_arguments = []
 
         for i, (label, condition, block) in enumerate(self.items):
-            if renpy.config.say_menu_text_filter:
-                label = renpy.config.say_menu_text_filter(label)
+            if renpy.config.use_menu_text_filter:
+                if renpy.config.say_menu_text_filter:
+                    label = renpy.config.say_menu_text_filter(label)
 
-            for f in renpy.config.say_menu_text_filters:
-                label = f(label)
+                for f in renpy.config.say_menu_text_filters:
+                    label = f(label)
 
             has_item = False
 
@@ -2914,7 +2975,7 @@ class TranslateSay(Say):
 
         ctx.translate_identifier = self.identifier
         ctx.alternate_translate_identifier = getattr(self, "alternate", None)
-        ctx.translated = False
+        ctx.translated = renpy.warp.warping and self.language is not None
 
         if self.language is None:
             # Potentially, jump to a translation.
@@ -2937,7 +2998,7 @@ class TranslateSay(Say):
         finally:
             hashed_key = renpy.astsupport.hash64(self.identifier)
 
-            if (self.identifier not in renpy.game.persistent._seen_translates) and (
+            if not renpy.warp.warping and (self.identifier not in renpy.game.persistent._seen_translates) and (
                 hashed_key not in renpy.game.persistent._seen_translates
             ):
                 if renpy.config.hash_seen:
@@ -2951,6 +3012,8 @@ class TranslateSay(Say):
             # Perform the equivalent of an endtranslate block.
             ctx.translate_identifier = None
             ctx.alternate_translate_identifier = None
+            if renpy.warp.warping:
+                ctx.translated = False
 
     def predict(self) -> list[Node | None]:
         renpy.display.predict.tlids = [self.identifier, getattr(self, "alternate", None)]
@@ -2967,15 +3030,18 @@ class TranslateSay(Say):
             renpy.display.predict.tlids = []
 
     def scry(self):
+        # Like execute, only the default-language node transfers control to a translation, and a translated
+        # node describes itself even if the language has changed since it started.
+        if self.language is not None:
+            return Say.scry(self)
+
         node = self.lookup()
 
         if node is None or node is self:
             return Say.scry(self)
 
-        rv = Scry()
-        rv._next = self.next
-
-        return rv
+        # The translation runs instead of this node, so the future is what the translation scries.
+        return node.scry()
 
     def get_reachable(self):
         rv = super().get_reachable()
@@ -3007,7 +3073,7 @@ class EndTranslate(Node):
         next_node(self.next)
 
         tlid = renpy.game.context().translate_identifier
-        if tlid is not None:
+        if tlid is not None and not renpy.warp.warping:
             hashed_key = renpy.astsupport.hash64(tlid)
 
             if (tlid not in renpy.game.persistent._seen_translates) and (

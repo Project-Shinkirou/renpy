@@ -28,15 +28,14 @@ DEF ANGLE = False
 
 from libc.stdlib cimport malloc, free
 from libc.math cimport roundf
-from sdl2 cimport *
+from renpy.pygame.sdl cimport *
 from renpy.uguu.gl cimport *
 import renpy.gl2.gl2functions
 
-from renpy.pygame.surface cimport PySurface_AsSurface
+from renpy.pygame.surface cimport Surface
 
 import renpy
 import renpy.pygame as pygame
-from renpy.pygame import Surface
 
 import os
 import os.path
@@ -54,13 +53,17 @@ from renpy.display.matrix cimport Matrix, MatrixStack
 
 cimport renpy.gl2.gl2texture as gl2texture
 
+from renpy.gl2.gl2mesh import drain_dead_buffers
 from renpy.gl2.gl2mesh cimport Mesh
 from renpy.gl2.gl2mesh3 cimport Mesh3
 from renpy.gl2.gl2polygon cimport Polygon
 from renpy.gl2.gl2model cimport GL2Model
 
 from renpy.gl2.gl2texture import Texture, TextureLoader
-from renpy.gl2.gl2shadercache import ShaderCache
+from renpy.gl2.gl2shader cimport Program
+from renpy.gl2.gl2shader import supports_program_binaries
+from renpy.gl2.gl2shadercache import ShaderCache, parse_glsl_version
+from renpy.gl2.gl2statecache cimport GLStateCache
 
 try:
     import emscripten
@@ -79,9 +82,62 @@ IDENTITY = renpy.display.render.IDENTITY
 # Should we try to vsync?
 vsync = True
 
-# A list of frame end times, used for the same purpose.
-frame_times = [ ]
+# Oversamples that differ by less than this share a render's cached texture. At this size, the
+# textures differ by about a pixel in every thousand.
+cdef double OVERSAMPLE_TOLERANCE = 0.001
 
+cdef GLenum CONTEXT_PROFILE_MASK = 0x9126
+cdef GLint CONTEXT_CORE_PROFILE_BIT = 0x00000001
+
+CORE_PROFILE_ONLY_FUNCTIONS = {
+    "glBindVertexArray",
+    "glDeleteVertexArrays",
+    "glGenVertexArrays",
+    "glGetStringi",
+}
+
+
+cdef object get_gl_string(GLenum name):
+    """
+    Returns the string the GL context reports for `name` or None if it
+    doesn't provide one.
+    """
+
+    cdef const char *s = <const char *> glGetString(name)
+
+    if s == NULL:
+        return None
+
+    return s.decode("utf-8", "replace")
+
+
+cdef set get_gl_extensions_list():
+    """
+    Returns the set of extensions via the indexed GL_EXTENSIONS query.
+    """
+
+    cdef GLint num = 0
+    cdef const char *s
+    cdef int i
+
+    extensions = set()
+
+    glGetIntegerv(GL_NUM_EXTENSIONS, &num)
+
+    for i in range(num):
+        s = <const char *> glGetStringi(GL_EXTENSIONS, i)
+
+        if s != NULL:
+            extensions.add(s.decode("utf-8", "replace"))
+
+    return extensions
+
+
+cdef void clear_color_buffer(int x, int y, int width, int height) noexcept nogil:
+    glEnable(GL_SCISSOR_TEST)
+    glScissor(x, y, width, height)
+    glClear(GL_COLOR_BUFFER_BIT)
+    glDisable(GL_SCISSOR_TEST)
 
 
 cdef class GL2Draw:
@@ -103,6 +159,10 @@ cdef class GL2Draw:
         # The physical size of the window we got.
         self.physical_size = None
 
+        # Tracks the window size and position, so they're saved in the
+        # preferences only once the window stops changing.
+        self.window_geometry_debouncer = renpy.display.core.WindowGeometryDebouncer()
+
         # The time of the last redraw.
         self.last_redraw_time = 0
 
@@ -120,7 +180,7 @@ cdef class GL2Draw:
         self.display_info = None
 
         # The DPI scale factor.
-        self.dpi_scale = renpy.display.interface.dpi_scale
+        self.dpi_scale = pygame.display.get_display_content_scale()
 
         # The number of frames to draw fast if the screen needs to be
         # updated.
@@ -128,6 +188,11 @@ cdef class GL2Draw:
 
         # The shader cache,
         self.shader_cache = None
+
+        self.gl_extensions = set()
+
+        self.state_cache = GLStateCache()
+        self.default_vao = 0
 
         # Has the position of this window ever been set?
         self.ever_set_position = False
@@ -192,7 +257,7 @@ cdef class GL2Draw:
         visible_h = info.current_h
 
         # Determine the visible area of the current head.
-        bounds = pygame.display.get_display_bounds(0)
+        bounds = pygame.display.get_display_bounds()[0]
 
         renpy.display.log.write("primary display bounds: %r", bounds)
 
@@ -207,6 +272,12 @@ cdef class GL2Draw:
             round(min(bound_h * virtual_ar, bound_w)),
             round(min(bound_w / virtual_ar, bound_h)),
             )
+
+        test_window_size = renpy.test.testexecution.get_test_window_size()
+        if test_window_size is not None:
+            self.dpi_scale = 1.0
+            self.info["max_window_size"] = test_window_size
+            return test_window_size
 
         if (not renpy.mobile) and (not maximized):
 
@@ -265,14 +336,40 @@ cdef class GL2Draw:
 
         renpy.display.log.write("swap interval: %r frames", vsync)
 
-    def select_gl_attributes(self, gles):
+    def gl_context_versions(self, gles):
+        """
+        Returns the list of (major, minor, profile) contexts to try, in order,
+        until one of them can be created.
+
+        Desktop: GL 3.3 compatibility, then GL 3.3 core, then GL 2.0
+        compatibility.
+        """
+
+        if gles:
+            return [ (3, 0, pygame.GL_CONTEXT_PROFILE_ES) ]
+
+        return [
+            (3, 3, pygame.GL_CONTEXT_PROFILE_COMPATIBILITY),
+            (3, 3, pygame.GL_CONTEXT_PROFILE_CORE),
+            (2, 0, pygame.GL_CONTEXT_PROFILE_COMPATIBILITY),
+            ]
+
+    def select_gl_attributes(self, gles, version=None):
         """
         *Internal*
         Selects the GL attributes and hints to use.
+
+        `version`
+            A (major, minor, profile) tuple giving the context to request. If
+            None, the first entry from gl_context_versions is used.
         """
 
         global vsync
 
+        if version is None:
+            version = self.gl_context_versions(gles)[0]
+
+        major, minor, profile = version
 
         pygame.display.gl_reset_attributes()
 
@@ -289,16 +386,10 @@ cdef class GL2Draw:
 
         pygame.display.gl_set_attribute(pygame.GL_SWAP_CONTROL, vsync)
 
-        if gles:
-            pygame.display.hint("SDL_OPENGL_ES_DRIVER", "1")
-            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3);
-            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 0);
-            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_ES)
-        else:
-            pygame.display.hint("SDL_OPENGL_ES_DRIVER", "0")
-            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 2);
-            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 0);
-            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_COMPATIBILITY)
+        pygame.display.hint("SDL_OPENGL_ES_DRIVER", "1" if gles else "0")
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, major)
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, minor)
+        pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, profile)
 
         if renpy.config.gl_set_attributes is not None:
             renpy.config.gl_set_attributes()
@@ -341,7 +432,7 @@ cdef class GL2Draw:
 
             if physical_size is not None:
                 pwidth, pheight = physical_size
-                if pos[0] + pwidth > rect[2] and pos[1] + pheight > rect[3]:
+                if pos[0] + pwidth > rect[0] + rect[2] or pos[1] + pheight > rect[1] + rect[3]:
                     continue
 
             return pos
@@ -358,6 +449,8 @@ cdef class GL2Draw:
         self.virtual_size = virtual_size
         vwidth, vheight = virtual_size
 
+        self.window_geometry_debouncer = renpy.display.core.WindowGeometryDebouncer()
+
         global vsync
 
         if not renpy.config.gl_enable:
@@ -371,9 +464,14 @@ cdef class GL2Draw:
         else:
             physical_size = renpy.game.preferences.physical_size
 
-        pwidth, pheight = self.select_physical_size(physical_size)
+        self.dpi_scale = pygame.display.get_display_content_scale()
 
-        if renpy.android or renpy.ios:
+        pwidth, pheight = self.select_physical_size(physical_size)
+        test_window_size = renpy.test.testexecution.get_test_window_size()
+
+        if test_window_size is not None:
+            fullscreen = False
+        elif renpy.android or renpy.ios:
             fullscreen = True
         elif renpy.emscripten:
             fullscreen = False
@@ -414,14 +512,14 @@ cdef class GL2Draw:
             gles = True
 
         elif renpy.ios:
-            window_flags |= pygame.WINDOW_ALLOW_HIGHDPI | pygame.RESIZABLE
+            window_flags |= pygame.WINDOW_HIGH_PIXEL_DENSITY | pygame.RESIZABLE
             pwidth = 0
             pheight = 0
             gles = True
 
         else:
-            if self.dpi_scale == 1.0:
-                window_flags |= pygame.WINDOW_ALLOW_HIGHDPI
+            if not renpy.windows or renpy.config.windows_high_pixel_density:
+                window_flags |= pygame.WINDOW_HIGH_PIXEL_DENSITY
 
             if renpy.config.gl_resize:
                 window_flags |= pygame.RESIZABLE
@@ -429,8 +527,8 @@ cdef class GL2Draw:
         if renpy.config.gl2_modify_window_flags is not None:
             window_flags = renpy.config.gl2_modify_window_flags(window_flags)
 
-        # Select the GL attributes and hints.
-        self.select_gl_attributes(gles)
+        if test_window_size is not None:
+            window_flags &= ~(pygame.WINDOW_HIGH_PIXEL_DENSITY | pygame.RESIZABLE)
 
         # Opens the window.
         #
@@ -439,29 +537,57 @@ cdef class GL2Draw:
 
         self.window = None
 
-        if (self.window is None) and fullscreen:
-            try:
-                renpy.display.log.write("Fullscreen mode.")
-                self.window = pygame.display.set_mode((0, 0), pygame.WINDOW_FULLSCREEN_DESKTOP | window_flags)
-            except pygame.error as e:
-                renpy.display.log.write("Opening in fullscreen failed: %r", e)
-                self.window = None
+        for version in self.gl_context_versions(gles):
+
+            renpy.display.log.write(
+                "Requesting OpenGL%s %d.%d%s.",
+                " ES" if gles else "", version[0], version[1],
+                " core" if version[2] == pygame.GL_CONTEXT_PROFILE_CORE else "")
+
+            # Select the GL attributes and hints.
+            self.select_gl_attributes(gles, version)
+
+            if fullscreen:
+                try:
+                    renpy.display.log.write("Fullscreen mode.")
+
+                    self.window = pygame.display.set_mode((0, 0), pygame.WINDOW_FULLSCREEN_DESKTOP | window_flags)
+                except pygame.error as e:
+                    renpy.display.log.write("Opening in fullscreen failed: %r", e)
+
+                    self.window = None
+
+            if self.window is None:
+                if renpy.game.preferences.maximized and test_window_size is None:
+                    window_flags |= pygame.WINDOW_MAXIMIZED
+                    pos = (pygame.WINDOWPOS_UNDEFINED, pygame.WINDOWPOS_UNDEFINED)
+                else:
+                    self.ever_set_position = True
+                    pos = self.get_window_position((pwidth, pheight))
+
+                try:
+                    renpy.display.log.write("Windowed mode.")
+
+                    self.window = pygame.display.set_mode((pwidth, pheight), window_flags, pos=pos)
+                except pygame.error as e:
+                    renpy.display.log.write("Could not get pygame screen: %r", e)
+
+                    self.window = None
+
+            if self.window is not None:
+                break
 
         if self.window is None:
+            if gles:
+                renpy.display.log.write(
+                    "Could not create an OpenGL ES 3.0 context, which Ren'Py requires.")
 
-            if renpy.game.preferences.maximized:
-                window_flags |= pygame.WINDOW_MAXIMIZED
-                pos = (pygame.WINDOWPOS_UNDEFINED, pygame.WINDOWPOS_UNDEFINED)
-            else:
-                self.ever_set_position = True
-                pos = self.get_window_position((pwidth, pheight))
+            return False
 
-            try:
-                renpy.display.log.write("Windowed mode.")
-                self.window = pygame.display.set_mode((pwidth, pheight), window_flags, pos=pos)
-            except pygame.error as e:
-                renpy.display.log.write("Could not get pygame screen: %r", e)
-                return False
+        # Nothing is bound in the new context, and any buffers of a previous
+        # one died with it.
+        self.default_vao = 0
+        self.state_cache.new_context(False)
 
         # Initialize OpenGL.
 
@@ -475,27 +601,58 @@ cdef class GL2Draw:
         # Load uguu, and init GL.
         renpy.uguu.gl.clear_missing_functions()
         renpy.uguu.gl.load()
-        if renpy.uguu.gl.check_missing_functions(renpy.gl2.gl2functions.required_functions):
+        if renpy.uguu.gl.check_missing_functions(("glGetIntegerv", "glGetString")):
             return False
 
         # Log the GL version.
-        vendor_string = <char *> glGetString(GL_VENDOR)
-        vendor = self.info["gpu_vendor"] = vendor_string.decode("utf-8")
+        vendor = self.info["gpu_vendor"] = get_gl_string(GL_VENDOR)
         renpy.display.log.write(f"Vendor: {vendor!r}")
 
-        renderer_string = <char *> glGetString(GL_RENDERER)
-        renderer = self.info["gpu_name"] = renderer_string.decode("utf-8")
+        renderer = self.info["gpu_name"] = get_gl_string(GL_RENDERER)
         renpy.display.log.write(f"Renderer: {renderer!r}")
 
-        version_string = <char *> glGetString(GL_VERSION)
-        version = self.info["gpu_driver_version"] = version_string.decode("utf-8")
+        version = self.info["gpu_driver_version"] = get_gl_string(GL_VERSION)
         renpy.display.log.write(f"Version: {version!r}")
+
+        self.state_cache.new_context(self.context_uses_core_profile(version))
+
+        required_functions = renpy.gl2.gl2functions.required_functions
+
+        if not self.state_cache.core_profile:
+            required_functions = set(required_functions) - CORE_PROFILE_ONLY_FUNCTIONS
+
+        if renpy.uguu.gl.check_missing_functions(required_functions):
+            return False
+
+        if self.state_cache.core_profile:
+            self.create_default_vao()
+
+        # The context may be reused from a renderer that existed before an utter restart,
+        # with its state (like the bound array buffer) left behind. Force the GL state to match
+        # the cache, as textures can be loaded before the first draw_render resets it.
+        self.state_cache.reset()
+
+        # The shading language version the context actually provides, which
+        # is what decides the dialect shaders are emitted in. This is read
+        # directly from the context.
+        glsl = get_gl_string(GL_SHADING_LANGUAGE_VERSION)
+
+        renpy.display.log.write(f"Shading language version: {glsl!r}")
+
+        glsl_version = parse_glsl_version(glsl)
+
+        self.info["glsl_version"] = glsl_version
 
         self.display_info = renpy.display.get_info()
         renpy.display.log.write(f"Display Info: {self.display_info}")
 
-        extensions_string = <char *> glGetString(GL_EXTENSIONS)
-        extensions = set(extensions_string.decode("utf-8").split(" "))
+        if self.state_cache.core_profile:
+            extensions = get_gl_extensions_list()
+        else:
+            extensions_string = get_gl_string(GL_EXTENSIONS)
+            extensions = set(extensions_string.split(" ")) if extensions_string is not None else set()
+
+        self.gl_extensions = extensions
 
         if renpy.config.log_gl_extensions:
 
@@ -514,7 +671,11 @@ cdef class GL2Draw:
             # give back control to browser regularly
             self.redraw_period = 0.1
 
-        self.shader_cache = ShaderCache("cache/shaders.txt", self.gles)
+        driver = (vendor, renderer, version, glsl)
+        binary_supported = supports_program_binaries(self.gles, version, extensions)
+        self.shader_cache = ShaderCache("cache/shaders.txt", self.gles, glsl_version, driver, binary_supported)
+
+        renpy.display.log.write("Emitting shaders as GLSL %s.", self.shader_cache.version)
 
         # Initialize the texture loader.
         self.texture_loader = TextureLoader(self)
@@ -522,6 +683,25 @@ cdef class GL2Draw:
         self.on_resize(first=True)
 
         return True
+
+    cdef bint context_uses_core_profile(GL2Draw self, object version) except *:
+        cdef object parsed_version = parse_glsl_version(version)
+        cdef GLint profile = 0
+
+        if self.gles or parsed_version is None or parsed_version < 320:
+            return False
+
+        glGetIntegerv(CONTEXT_PROFILE_MASK, &profile)
+
+        return profile & CONTEXT_CORE_PROFILE_BIT
+
+    cdef void create_default_vao(GL2Draw self) noexcept nogil:
+        cdef GLuint vao = 0
+
+        glGenVertexArrays(1, &vao)
+        glBindVertexArray(vao)
+
+        self.default_vao = vao
 
     def on_resize(self, first=False, full_reset=False):
 
@@ -536,8 +716,53 @@ cdef class GL2Draw:
             if full_reset:
                 self.shader_cache.clear()
 
+                # Free the texture loader's program now, before any new program exists. If the context has been
+                # replaced, freeing it after the new context reuses its number would delete a new program.
+                self.texture_loader.ftl_program = None
+
+                # Delete the textures that can be freed while the old context is current, before new_context
+                # makes the loader forget them. If no context is current, they stay queued.
+                renpy.display.interface.kill_textures()
+
         if full_reset:
-            if pygame.display.get_window().recreate_gl_context(always=renpy.emscripten):
+            # On the first call, init has just set up the context, so there's nothing to replace.
+            force_new = renpy.display.interface.gl_context_force_new and not first
+            renpy.display.interface.gl_context_force_new = False
+
+            # The context may have been replaced, so the GL state below is reset either way.
+            replaced = pygame.display.get_window().recreate_gl_context(always=force_new)
+
+            # A restored WebGL context keeps its handle, but loses its objects.
+            replaced = replaced or renpy.display.interface.gl_context_objects_lost
+            renpy.display.interface.gl_context_objects_lost = False
+
+            if not first:
+                # A replaced context took its textures with it, and their numbers may be reused. A kept context
+                # deletes the textures that stayed queued because no context was current before.
+                if replaced:
+                    self.texture_loader.new_context()
+                else:
+                    self.texture_loader.cleanup()
+
+                # Delete the GL objects the state cache is about to forget, in case the context was kept. If it
+                # was replaced, the new context doesn't have these names yet, so deleting them does nothing.
+                drain_dead_buffers(self.state_cache)
+                self.state_cache.delete_scratch_buffers()
+
+                if self.default_vao:
+                    glDeleteVertexArrays(1, &self.default_vao)
+                    self.default_vao = 0
+
+                # Mesh buffers survive in a kept context, so only a replaced one starts a new buffer generation.
+                self.state_cache.new_context(self.context_uses_core_profile(get_gl_string(GL_VERSION)), replaced)
+
+                if self.state_cache.core_profile:
+                    self.create_default_vao()
+
+                # Make the new context's GL state match the cache.
+                self.state_cache.reset()
+
+            elif renpy.emscripten:
                 renpy.display.interface.kill_textures()
 
         # Are we in fullscreen mode?
@@ -570,9 +795,6 @@ cdef class GL2Draw:
 
         if not fullscreen:
             renpy.game.preferences.maximized = maximized
-
-        if not fullscreen and not maximized:
-            renpy.game.preferences.physical_size = self.get_physical_size()
 
         if renpy.config.adjust_view_size is not None:
             view_width, view_height = renpy.config.adjust_view_size(pwidth, pheight)
@@ -675,6 +897,13 @@ cdef class GL2Draw:
         else:
             maximized = renpy.game.preferences.maximized
 
+        test_window_size = renpy.test.testexecution.get_test_window_size()
+        if test_window_size is not None:
+            self.dpi_scale = 1.0
+            width, height = test_window_size
+            fullscreen = False
+            maximized = False
+
         renpy.display.log.write("Requested resize to %dx%d, fullscreen=%d, maximized=%d", width, height, fullscreen, maximized)
         pygame.display.get_window().resize((width, height), opengl=True, fullscreen=fullscreen, maximized=maximized)
 
@@ -697,12 +926,63 @@ cdef class GL2Draw:
         size = renpy.display.core.get_size()
         drawable_size = pygame.display.get_drawable_size()
 
+        dpi_changed = False
+
+        window_display_scale = pygame.display.get_window_display_scale()
+
+        if window_display_scale is None or window_display_scale <= 0.0:
+            window_display_scale = 1.0
+
+        window_pixel_density = pygame.display.get_window_pixel_density()
+
+        if window_pixel_density is None or window_pixel_density <= 0.0:
+            window_pixel_density = 1.0
+
+        window_dpi_scale = window_display_scale / window_pixel_density
+
+        # SDL computes the pixel density from the integer window and drawable
+        # sizes, so with fractional scaling (e.g. Wayland at 175%) it can differ
+        # from the display scale by rounding error. Snap scales within that error
+        # of a multiple of 0.25, as acting on the error resizes the window, which
+        # changes the rounding error, which causes another resize, and so on forever.
+        nearest_dpi_scale = round(window_dpi_scale * 4.0) / 4.0
+        if nearest_dpi_scale > 0.0 and abs(window_dpi_scale - nearest_dpi_scale) < 0.01:
+            window_dpi_scale = nearest_dpi_scale
+
+        if renpy.test.testexecution.get_test_window_size() is not None:
+            window_dpi_scale = 1.0
+
+        dpi_changed = abs(window_dpi_scale - self.dpi_scale) >= 0.01
+
+        if dpi_changed:
+            if not fullscreen and not maximized and self.physical_size is not None:
+                logical_width, logical_height = self.get_physical_size()
+                target_size = (
+                    round(logical_width * window_dpi_scale),
+                    round(logical_height * window_dpi_scale),
+                )
+
+                self.dpi_scale = window_dpi_scale
+
+                if target_size != size:
+                    pygame.display.get_window().resize(
+                        target_size,
+                        opengl=True,
+                        fullscreen=False,
+                        maximized=False,
+                    )
+                    size = renpy.display.core.get_size()
+                    drawable_size = pygame.display.get_drawable_size()
+            else:
+                self.dpi_scale = window_dpi_scale
+
         if (
             (force) or
             (fullscreen != renpy.display.interface.fullscreen) or
             (size != self.physical_size) or
             (drawable_size != self.drawable_size) or
-            (self.maximized != maximized)
+            (self.maximized != maximized) or
+            dpi_changed
         ):
 
             self.maximized = maximized
@@ -710,9 +990,63 @@ cdef class GL2Draw:
             renpy.display.interface.before_resize()
             self.on_resize(full_reset=full_reset)
 
-            return True
+            rv = True
         else:
-            return False
+            rv = False
+
+        self.save_window_geometry(fullscreen)
+
+        return rv
+
+    def save_window_geometry(self, fullscreen):
+        """
+        Saves the window size and position in the preferences, once they have
+        stayed the same for renpy.display.core.WINDOW_GEOMETRY_STABLE_TIME
+        seconds while the window is not fullscreen, maximized, minimized, or
+        hidden. Waiting lets window animations, like the asynchronous
+        fullscreen transition on macOS, finish before anything is saved.
+
+        `fullscreen` is True if the window is fullscreen.
+        """
+
+        if self.physical_size is None:
+            return
+
+        window = pygame.display.get_window()
+        flags = window.get_window_flags()
+
+        ineligible = (
+            fullscreen or
+            renpy.display.interface.fullscreen or
+            renpy.mobile or
+            (renpy.test.testexecution.get_test_window_size() is not None) or
+            (flags & (pygame.WINDOW_MAXIMIZED | pygame.WINDOW_MINIMIZED | pygame.WINDOW_HIDDEN))
+        )
+
+        if ineligible:
+            geometry = None
+        else:
+            if renpy.windows or renpy.macintosh or renpy.linux:
+                position = window.get_position()
+            else:
+                position = None
+
+            geometry = (self.get_physical_size(), position)
+
+        # Window animations run in real time, so this uses a clock that
+        # RENPY_TIMEWARP doesn't scale.
+        geometry = self.window_geometry_debouncer.check(geometry, time.monotonic())
+
+        if geometry is None:
+            return
+
+        size, position = geometry
+
+        renpy.game.preferences.physical_size = size
+
+        if position is not None:
+            renpy.game.preferences.window_position = position
+            renpy.game.preferences.window_position_layout = renpy.game.interface.get_display_layout()
 
     def quit(GL2Draw self):
         """
@@ -729,6 +1063,12 @@ cdef class GL2Draw:
 
         if self.shader_cache is not None:
             self.shader_cache.save()
+
+        self.state_cache.delete_scratch_buffers()
+
+        if self.default_vao:
+            glDeleteVertexArrays(1, &self.default_vao)
+            self.default_vao = 0
 
 
     cdef void change_fbo(self, GLuint fbo):
@@ -753,12 +1093,12 @@ cdef class GL2Draw:
         cdef GLint max_texture_size
 
         # Store the default FBO.
-        glGetIntegerv(GL_FRAMEBUFFER_BINDING, <GLint *> &self.default_fbo);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, <GLint *> &self.default_fbo)
         self.current_fbo = self.default_fbo
 
         # Store the default RBO
         cdef GLuint default_renderbuffer
-        glGetIntegerv(GL_RENDERBUFFER_BINDING, <GLint *> &default_renderbuffer);
+        glGetIntegerv(GL_RENDERBUFFER_BINDING, <GLint *> &default_renderbuffer)
 
         # Generate the framebuffer.
         glGenFramebuffers(1, &self.fbo)
@@ -881,6 +1221,13 @@ cdef class GL2Draw:
             glDeleteRenderbuffers(1, &self.depth_renderbuffer_1px)
 
 
+    def get_vsync(self):
+        """
+        Returns True if drawing is synchronized to the display's refresh.
+        """
+
+        return vsync != 0
+
     def can_block(self):
         """
         Returns True if we can block to wait for input, False if the screen
@@ -966,8 +1313,6 @@ cdef class GL2Draw:
         Called to flip the screen after it's drawn.
         """
 
-        start = time.time()
-
         renpy.plog(1, "flip")
 
         try:
@@ -976,24 +1321,6 @@ cdef class GL2Draw:
             renpy.display.log.write("Flip failed %r", e)
             renpy.game.interface.display_reset = True
 
-        end = time.time()
-
-        if vsync:
-
-            # When the window is covered, we can get into a state where no
-            # drawing occurs and everything goes fast. Detect that and
-            # sleep.
-
-            frame_times.append(end)
-
-            if len(frame_times) > 10:
-                frame_times.pop(0)
-
-                # If we're running at over 1000 fps, vsync is broken.
-                if (frame_times[-1] - frame_times[0] < .001 * 10):
-                    time.sleep(1.0 / 120.0)
-                    renpy.plog(1, "after broken vsync sleep")
-
 
     def draw_screen(self, render_tree, flip=True, screenshot=False):
         """
@@ -1001,6 +1328,9 @@ cdef class GL2Draw:
         """
 
         renpy.plog(1, "start draw_screen")
+
+        self.state_cache.buffer_frame += 1
+        drain_dead_buffers(self.state_cache)
 
         if renpy.display.video.fullscreen:
             surf = renpy.display.video.render_movie("movie", self.virtual_size[0], self.virtual_size[1])
@@ -1035,7 +1365,10 @@ cdef class GL2Draw:
         # Clear the screen.
         clear_r, clear_g, clear_b = renpy.color.Color(renpy.config.gl_clear_color).rgb
         glClearColor(clear_r, clear_g, clear_b, 0.0 if screenshot else 1.0)
-        glClear(GL_COLOR_BUFFER_BIT)
+        if screenshot:
+            clear_color_buffer(0, 0, <int> w, <int> h)
+        else:
+            glClear(GL_COLOR_BUFFER_BIT)
 
         # Project the child from virtual space to the screen space.
         cdef Matrix transform
@@ -1046,10 +1379,9 @@ cdef class GL2Draw:
 
         # Set up the default modes.
         glEnable(GL_BLEND)
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
 
         # Use the context to draw the render tree.
-        draw_render(surf, w, h, transform)
+        draw_render(surf, w, h, transform, self.state_cache)
 
         if flip:
             self.flip()
@@ -1063,12 +1395,13 @@ cdef class GL2Draw:
 
         `reverse`
              A MatrixStack that transforms from the model space to the drawable space. This is used to determine the
-             size of the textures to create when rendering to a texture, in some cases. This is only used to get the
-             size right, the position and rotation may or may not be correct.
+             size of the textures to create when rendering to a texture, in some cases. It includes the offsets
+             children are drawn at, so a perspective projection can find how far a mesh is from the camera, but
+             clipping and other effects of drawing are ignored.
 
         """
 
-        if isinstance(what, Surface):
+        if isinstance(what, pygame.Surface):
             what = self.load_texture(what)
             self.load_all_textures(what, reverse)
             return
@@ -1082,11 +1415,16 @@ cdef class GL2Draw:
         cdef Render r = what
         cdef GL2Model model
         cdef int i
+        cdef MatrixStack outer
+        cdef MatrixStack child_reverse
 
         if r.loaded:
             return
 
         r.loaded = True
+
+        # The stack for the coordinates of r, and the stack for the coordinates of its children.
+        outer = reverse
 
         if r.reverse is not None:
             reverse = reverse.get_child().inplace_multiply(r.reverse)
@@ -1096,13 +1434,50 @@ cdef class GL2Draw:
         # even if uniforms isn't used.
 
         for c in r.children:
-            self.load_all_textures(c[0], reverse)
+            cx = c[1]
+            cy = c[2]
+
+            if cx or cy:
+                # Like draw_render, offset the child before applying r.reverse. Under a perspective camera,
+                # the offset can change how far the child is from the camera, and so how much it's scaled.
+                child_reverse = reverse.get_child()
+                child_reverse.ctake(outer)
+                child_reverse.inplace_offset(cx, cy)
+
+                if r.reverse is not None:
+                    child_reverse.inplace_multiply(r.reverse)
+
+                self.load_all_textures(c[0], child_reverse)
+
+            else:
+                self.load_all_textures(c[0], reverse)
 
         # If we have a mesh (or mesh=True), create the GL2Model.
         if r.mesh:
 
             if (r.mesh is True) and (not r.children):
                 return
+
+            oversample = self.estimate_mesh_scale(r, reverse)
+
+            if oversample is None:
+                # Part of the mesh is behind the camera, so it may be scaled up without limit.
+                oversample = renpy.config.mesh_oversample
+
+            elif r.properties is not None:
+                oversample *= r.properties.get("mesh_oversample_scale", 1.0)
+
+            oversample = max(1.0, min(oversample, renpy.config.mesh_oversample))
+
+            if (r.properties is not None) and not r.properties.get("mesh_oversample", True):
+                oversample = 1.0
+
+            # The children are rendered before the uniforms, so a render that is both a child
+            # and a uniform shares the child's oversampled texture.
+            textures = [
+                self.render_to_texture(c[0], properties=r.properties, oversample=oversample)
+                for c in r.children
+            ]
 
             if not r.uniforms:
                 uniforms = None
@@ -1114,8 +1489,9 @@ cdef class GL2Draw:
                 for k, v in r.uniforms.items():
                     if isinstance(v, Render):
                         self.load_all_textures(v, reverse)
-                        uniforms[k] = ctex = self.render_to_texture(v, properties=r.properties)
+                        uniforms[k] = ctex = self.render_to_texture(v, properties=r.properties, oversample=None)
                         uniforms.setdefault(k + "_res", (ctex.texture_width, ctex.texture_height))
+                        uniforms.setdefault(k + "_OP_virtual_size", (v.width, v.height))
                     else:
                         uniforms[k] = v
             else:
@@ -1127,13 +1503,8 @@ cdef class GL2Draw:
                 r.shaders,
                 uniforms)
 
-            tx, ty = reverse.transform(1, 1)
-            oversample = math.hypot(tx, ty) / math.hypot(1, 1)
-
-            oversample = max(1.0, min(oversample, renpy.config.mesh_oversample))
-
-            for i, c in enumerate(r.children):
-                model.set_texture(i, self.render_to_texture(c[0], properties=r.properties, oversample=oversample))
+            for i, texture in enumerate(textures):
+                model.set_texture(i, texture)
 
             if r.mesh is True:
                 tex = model.get_texture(0)
@@ -1153,12 +1524,148 @@ cdef class GL2Draw:
             for v in r.uniforms.values():
                 if isinstance(v, Render):
                     self.load_all_textures(v, reverse)
-                    self.render_to_texture(v, properties=r.properties)
+                    self.render_to_texture(v, properties=r.properties, oversample=None)
+
+    def estimate_mesh_scale(self, Render r, Matrix reverse):
+        """
+        Returns how much the mesh of `r` is scaled up when drawn, used to choose how much to oversample its texture.
+        `reverse` transforms the mesh's coordinates, which are the coordinates of the children of `r`, to the screen.
+
+        The scale is the derivative of the projected position along (1, 1), the largest at the four corners of `r`.
+        For an affine matrix it's the same everywhere: the scale and rotation of the matrix, without its offset. A
+        perspective projection also has to be divided by w, or the distance of the camera would count as scaling,
+        and a mesh tilted towards the camera is scaled more at one end than the other.
+
+        Returns None if a corner is behind the camera.
+        """
+
+        # When w doesn't depend on x and y, as for an affine matrix or a mesh facing a perspective camera, the
+        # scale is the same everywhere on the mesh.
+        if reverse.wdx == 0 and reverse.wdy == 0:
+            if reverse.wdw <= 0:
+                return None
+
+            dx, dy = reverse.transform(1, 1, 0, 0)
+            return math.hypot(dx, dy) / math.hypot(1, 1) / reverse.wdw
+
+        forward = None
+
+        if r.reverse is not None:
+            forward = r.forward if r.forward is not None else r.reverse.inverse()
+
+        dx, dy, _, dw = reverse.transform(1, 1, 0, 0, components=4)
+
+        rv = 0.0
+
+        for x, y in ((0, 0), (r.width, 0), (0, r.height), (r.width, r.height)):
+            mx, my, mz, mw = x, y, 0.0, 1.0
+
+            if forward is not None:
+                mx, my, mz, mw = forward.transform(x, y, 0.0, 1.0, components=4)
+
+                if mw <= 0:
+                    return None
+
+                mx /= mw
+                my /= mw
+                mz /= mw
+                mw = 1.0
+
+            px, py, _, pw = reverse.transform(mx, my, mz, mw, components=4)
+
+            if pw <= 0:
+                return None
+
+            tx = (dx * pw - px * dw) / (pw * pw)
+            ty = (dy * pw - py * dw) / (pw * pw)
+
+            rv = max(rv, math.hypot(tx, ty) / math.hypot(1, 1))
+
+        return rv
+
+    def create_cropped_texture(self, Render what, rect, properties, double oversample):
+        """
+        Renders the part of `what` inside `rect` to a texture, as requested by the crop_texture property of
+        `what`. `rect` is an (x, y, width, height) rectangle in the coordinates of `what`. `properties` and
+        `oversample` are as for render_to_texture.
+
+        The rectangle is grown outwards to whole texels of the texture, plus a texel of transparent padding, so the
+        texels are in the same place whatever the rectangle is, and a crop that changes from frame to frame doesn't
+        change how `what` is sampled. What `what` draws is still clipped to its own bounds.
+
+        The to_crop field of the texture is set to (x offset, y offset, x scale, y scale), so that a texture
+        coordinate uv for all of `what` becomes offset + uv * scale in the cropped texture.
+        """
+
+        x, y, w, h = rect
+
+        # The number of texels per unit of `what`, as render_to_texture will compute it.
+        sx = oversample
+        sy = oversample
+
+        if properties.get("drawable_resolution", True):
+            sx *= self.virt_to_draw.xdx
+            sy *= self.virt_to_draw.ydy
+
+        # A texture larger than the maximum size would be shrunk to fit, by an amount that depends on the
+        # rectangle. Instead, lower the oversample so that all of `what` fits, with texels to spare for
+        # growing the rectangle.
+        max_width = self.texture_loader.max_texture_width - 2
+        max_height = self.texture_loader.max_texture_height - 2
+
+        texture_oversample = oversample
+
+        if what.width * sx > max_width or what.height * sy > max_height:
+            factor = min(max_width / (what.width * sx), max_height / (what.height * sy))
+            texture_oversample *= factor
+            sx *= factor
+            sy *= factor
+
+        # Grow the rectangle by a texel, so the texels at its edge are transparent even when a texel is larger
+        # than any padding in the rectangle, as shaders may not sample past the edge.
+        left = max(0, math.floor(x * sx) - 1) / sx
+        top = max(0, math.floor(y * sy) - 1) / sy
+        right = (math.ceil((x + w) * sx) + 1) / sx
+        bottom = (math.ceil((y + h) * sy) + 1) / sy
+
+        cropped = Render(right - left, bottom - top)
+        cropped.xclipping = True
+        cropped.yclipping = True
+
+        # Growing the rectangle can take it past the edge of `what`, which must still clip what it draws.
+        if right > what.width or bottom > what.height:
+            clipped = Render(what.width - left, what.height - top)
+            clipped.xclipping = True
+            clipped.yclipping = True
+            clipped.subpixel_blit(what, (-left, -top))
+            cropped.blit(clipped, (0, 0))
+        else:
+            cropped.subpixel_blit(what, (-left, -top))
+
+        rv = self.texture_loader.render_to_texture(cropped, properties, texture_oversample)
+
+        # Cache the texture under the oversample that was requested, even if it was lowered to fit.
+        rv.render_oversample = oversample
+
+        cw = right - left
+        ch = bottom - top
+        rv.to_crop = (-left / cw, -top / ch, what.width / cw, what.height / ch)
+
+        return rv
 
     def render_to_texture(self, what, alpha=True, properties={}, oversample=1.0):
         """
         Renders `what` to a texture. The texture will have the drawable
-        size of `what`.
+        size of `what`, multiplied by `oversample`.
+
+        The texture is cached on `what`, and returned again when the same oversample,
+        within OVERSAMPLE_TOLERANCE, is requested. A request for a different oversample
+        renders `what` again, and the new texture replaces the cached one.
+
+        If `oversample` is None, a cached texture is returned whatever its oversample,
+        and `what` is rendered without oversampling if there isn't one. This is used for
+        renders passed as uniforms, so a render that is also the child of a mesh shares
+        the mesh's texture.
         """
 
         if properties is None:
@@ -1167,7 +1674,7 @@ cdef class GL2Draw:
         else:
             need_mipmap = properties.get("mipmap", False)
 
-        if isinstance(what, Surface):
+        if isinstance(what, pygame.Surface):
             what = self.load_texture(what)
 
             texture_transform = MatrixStack([1, 0, 0, 1])
@@ -1178,12 +1685,35 @@ cdef class GL2Draw:
                 what.add_mipmap()
             return what
 
-        if what.cached_texture is not None:
-            if need_mipmap:
-                what.cached_texture.add_mipmap()
-            return what.cached_texture
+        cached = what.cached_texture
 
-        rv = self.texture_loader.render_to_texture(what, properties, oversample)
+        if cached is not None:
+
+            # A texture that wasn't rendered from `what`, like a loaded image, has no oversample
+            # and is always used. (This may also be a Render, for an image loaded as tiles.)
+            cached_oversample = getattr(cached, "render_oversample", None)
+
+            # The oversample is computed from single-precision matrices, so it varies slightly
+            # between frames when the mesh rotates. Treat nearly equal values as the same.
+            if (
+                (oversample is None)
+                or (cached_oversample is None)
+                or (abs(cached_oversample - oversample) < OVERSAMPLE_TOLERANCE)
+            ):
+                if need_mipmap:
+                    cached.add_mipmap()
+                return cached
+
+        if oversample is None:
+            oversample = 1.0
+
+        crop = what.properties.get("crop_texture", None) if isinstance(what, Render) and what.properties else None
+
+        if crop is not None:
+            rv = self.create_cropped_texture(what, crop, properties, oversample)
+        else:
+            rv = self.texture_loader.render_to_texture(what, properties, oversample)
+
         what.cached_texture = rv
 
         return rv
@@ -1218,10 +1748,9 @@ cdef class GL2Draw:
 
         # Set up the default modes.
         glEnable(GL_BLEND)
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
 
         # Use the context to draw the surface tree.
-        draw_render(what, 1, 1, transform)
+        draw_render(what, 1, 1, transform, self.state_cache)
 
         cdef unsigned char pixel[4]
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel)
@@ -1301,7 +1830,7 @@ cdef class GL2Draw:
             sw, sh = self.drawable_size
 
         full = renpy.display.pgrender.surface_unscaled((sw, sh), True)
-        surf = PySurface_AsSurface(full)
+        surf = (<Surface> full).sdl_surface
 
         # Create an array that can hold densely-packed pixels.
         raw_pixels = <unsigned char *> malloc(surf.w * surf.h * 4)
@@ -1359,7 +1888,13 @@ cdef class GL2Draw:
         return rv
 
     def kill_textures(self):
+        """
+        Called when the caches holding textures have been emptied. Deletes the textures that were freed, and drops
+        the textures queued to load ahead of time, which load when they're drawn instead.
+        """
+
         if self.texture_loader is not None:
+            self.texture_loader.dequeue_textures()
             self.texture_loader.cleanup()
 
     def event_peek_sleep(self):
@@ -1451,6 +1986,7 @@ cdef class GL2DrawingContext:
         rv.width = self.width
         rv.height = self.height
         rv.debug = self.debug
+        rv.state_cache = self.state_cache
 
         rv.projection_matrix.ctake(self.projection_matrix)
         rv.view_matrix.ctake(self.view_matrix)
@@ -1466,6 +2002,7 @@ cdef class GL2DrawingContext:
         rv.pixel_perfect = self.pixel_perfect
         rv.has_depth = self.has_depth
         rv.cull_face = self.cull_face
+        rv.pixels_per_unit = self.pixels_per_unit
 
         return rv
 
@@ -1486,7 +2023,7 @@ cdef class GL2DrawingContext:
         rv.pop("pixel_perfect", None)
         return rv
 
-    def merge_uniforms(self, dict uniforms):
+    cpdef void merge_uniforms(self, dict uniforms):
         """
         Merges the child uniforms into the current uniforms.
         """
@@ -1495,11 +2032,19 @@ cdef class GL2DrawingContext:
             self.uniforms = uniforms
             return
 
+        cdef dict config_merge = renpy.config.merge_uniforms
+
         self.uniforms = dict(self.uniforms)
 
+        # When config.merge_uniforms is empty (the default), a plain update avoids the per-key membership tests.
+        if not config_merge:
+            self.uniforms.update(uniforms)
+
+            return
+
         for k, v in uniforms.items():
-            if (k in self.uniforms) and (k in renpy.config.merge_uniforms):
-                self.uniforms[k] = renpy.config.merge_uniforms[k](self.uniforms[k], v)
+            if (k in self.uniforms) and (k in config_merge):
+                self.uniforms[k] = config_merge[k](self.uniforms[k], v)
             else:
                 self.uniforms[k] = v
 
@@ -1517,14 +2062,16 @@ cdef class GL2DrawingContext:
         halfwidth = self.width / 2.0
         halfheight = self.height / 2.0
 
-        sx = 0
-        sy = 0
-        sz = 0
-        sw = 1
+        if halfwidth == 0.0 or halfheight == 0.0:
+            return
 
-        self.model_matrix.transform4(&sx, &sy, &sz, &sw, sx, sy, sz, sw)
-        self.view_matrix.transform4(&sx, &sy, &sz, &sw, sx, sy, sz, sw)
-        self.projection_matrix.transform4(&sx, &sy, &sz, &sw, sx, sy, sz, sw)
+        sx = self.model_matrix.xdw
+        sy = self.model_matrix.ydw
+        sz = self.model_matrix.zdw
+        sw = self.model_matrix.wdw
+
+        # Apply the view and projection matrices in one step using the premultiplied projectionview matrix.
+        self.projectionview_matrix.transform4(&sx, &sy, &sz, &sw, sx, sy, sz, sw)
 
         sx = roundf(sx * 10000) / 10000
         sy = roundf(sy * 10000) / 10000
@@ -1554,7 +2101,7 @@ cdef class GL2DrawingContext:
             if model.reverse is not IDENTITY:
                 self.clip_polygon = self.clip_polygon.multiply_matrix(model.forward)
 
-            mesh = mesh.crop(self.clip_polygon)
+            mesh = mesh.get_cropped_mesh(self.clip_polygon)
 
         if not mesh.triangles:
             return
@@ -1566,7 +2113,10 @@ cdef class GL2DrawingContext:
             self.model_matrix.inplace_multiply(model.reverse)
 
         if model.shaders:
-            self.shaders = self.shaders + model.shaders
+            if self.shaders:
+                self.shaders = self.shaders + model.shaders
+            else:
+                self.shaders = model.shaders
 
         if model.uniforms:
             self.merge_uniforms(model.uniforms)
@@ -1575,7 +2125,7 @@ cdef class GL2DrawingContext:
             import renpy.gl2.gl2debug as gl2debug
             gl2debug.geometry(mesh, self.view_matrix * self.model_matrix, 1, 1)
 
-        program = gl2draw.shader_cache.get(self.shaders)
+        cdef Program program = gl2draw.shader_cache.get(self.shaders)
 
         program.draw(self, model, mesh)
 
@@ -1648,7 +2198,7 @@ cdef class GL2DrawingContext:
                 ctx.draw_model(what)
                 return
 
-            if isinstance(what, Surface):
+            if isinstance(what, pygame.Surface):
                 what = (<GL2Draw> renpy.display.draw).load_texture(what)
 
         cdef Render r = what
@@ -1700,30 +2250,17 @@ cdef class GL2DrawingContext:
             self.pixel_perfect = False
 
         if r.shaders is not None:
-            self.shaders = self.shaders + r.shaders
-
-        children = r.children
+            if self.shaders:
+                self.shaders = self.shaders + r.shaders
+            else:
+                self.shaders = r.shaders
 
         if r.cached_model is not None:
-            children = [ (r.cached_model, 0, 0, False, False) ]
-        else:
-            if r.uniforms:
-                self.merge_uniforms(r.uniforms)
+            if not has_reverse: # fast path: with no reverse transform, the model can be drawn directly
+                self.draw_model(r.cached_model)
+            else:
+                ctx = self.child_context()
 
-        for child, cx, cy, focus, main in children:
-
-            ctx = self.child_context()
-
-            if (cx or cy):
-                if type(cx) is not int:
-                    ctx.pixel_perfect = False
-
-                ctx.model_matrix.inplace_offset(cx, cy)
-
-                if ctx.clip_polygon is not None:
-                    ctx.clip_polygon = ctx.clip_polygon.offset(-cx, -cy)
-
-            if has_reverse:
                 ctx.model_matrix.inplace_multiply(r.reverse)
 
                 if r.matrix_kind == MATRIX_PROJECTION:
@@ -1745,10 +2282,54 @@ cdef class GL2DrawingContext:
                 if ctx.clip_polygon is not None:
                     ctx.clip_polygon = ctx.clip_polygon.multiply_matrix(r.forward)
 
-            ctx.draw_one(child)
+                ctx.draw_model(r.cached_model)
+
+        else:
+            if r.uniforms:
+                self.merge_uniforms(r.uniforms)
+
+            children = r.children
+
+            for child, cx, cy, focus, main in children:
+                ctx = self.child_context()
+
+                if (cx or cy):
+                    if type(cx) is not int:
+                        ctx.pixel_perfect = False
+
+                    ctx.model_matrix.inplace_offset(cx, cy)
+
+                    if ctx.clip_polygon is not None:
+                        ctx.clip_polygon = ctx.clip_polygon.offset(-cx, -cy)
+
+                if has_reverse:
+                    ctx.model_matrix.inplace_multiply(r.reverse)
+
+                    if r.matrix_kind == MATRIX_PROJECTION:
+                        ctx.projection_matrix.inplace_multiply(ctx.view_matrix)
+                        ctx.projection_matrix.inplace_multiply(ctx.model_matrix)
+
+                        ctx.view_matrix.ctake(IDENTITY)
+                        ctx.model_matrix.ctake(IDENTITY)
+
+                        ctx.projectionview_matrix.ctake(ctx.projection_matrix)
+
+                    elif r.matrix_kind == MATRIX_VIEW:
+                        ctx.view_matrix.inplace_multiply(ctx.model_matrix)
+                        ctx.model_matrix.ctake(IDENTITY)
+
+                        ctx.projectionview_matrix.ctake(ctx.projection_matrix)
+                        ctx.projectionview_matrix.inplace_multiply(ctx.view_matrix)
+
+                    if ctx.clip_polygon is not None:
+                        ctx.clip_polygon = ctx.clip_polygon.multiply_matrix(r.forward)
+
+                ctx.draw_one(child)
 
         if has_depth:
             glDisable(GL_DEPTH_TEST)
+
+            self.has_depth = False
 
         return 0
 
@@ -1757,7 +2338,7 @@ cdef class GL2DrawingContext:
 root_context = GL2DrawingContext()
 
 
-def draw_render(what, int drawable_width, int drawable_height, Matrix projection, invert_front_face: bool = False):
+def draw_render(what, int drawable_width, int drawable_height, Matrix projection, GLStateCache state_cache, invert_front_face: bool = False):
     """
     Renders `what` to the current OpenGL context.
 
@@ -1775,6 +2356,10 @@ def draw_render(what, int drawable_width, int drawable_height, Matrix projection
         The projection matrix to use to transform from view space
         to the viewport.
 
+    `state_cache`
+        The GL2Draw's GLStateCache, used to avoid redundant GL state
+        changes during this render pass.
+
     `invert_front_face`
         If True, the front face is inverted, so that if "cw" is requested, "ccw" is used,
         and vice versa. Used when rendering to a texture.
@@ -1785,11 +2370,18 @@ def draw_render(what, int drawable_width, int drawable_height, Matrix projection
     current_invert_front_face = invert_front_face
     set_cull_face(None)
 
+    # Reset the GL state cache at the start of each render pass.
+    state_cache.reset()
+
     cdef GL2DrawingContext ctx = root_context
 
     ctx.width = drawable_width
     ctx.height = drawable_height
     ctx.debug = False
+
+    # The projection maps the width of the render to the two units of clip space, which span drawable_width pixels.
+    ctx.pixels_per_unit = abs(projection.xdx) * drawable_width / 2.0
+    ctx.state_cache = state_cache
 
     ctx.projection_matrix.ctake(projection)
     ctx.view_matrix.ctake(IDENTITY)
@@ -1808,6 +2400,13 @@ def draw_render(what, int drawable_width, int drawable_height, Matrix projection
 
     ctx.draw_one(what)
 
+    # Restore the GL state to Ren'Py's defaults after the render pass.
+    state_cache.set_blend(GL_FUNC_ADD, GL_FUNC_ADD, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+    state_cache.set_color_mask(True, True, True, True)
+
+    # Disable all vertex attrib arrays.
+    state_cache.sync_attrib_arrays(0)
+
     while ctx is not None:
         ctx.uniforms = None
         ctx.properties = None
@@ -1817,7 +2416,7 @@ def draw_render(what, int drawable_width, int drawable_height, Matrix projection
 
 
 # A set of uniforms that are defined by Ren'Py, and shouldn't be set in ATL.
-standard_uniforms = { "u_transform", "u_projection", "u_view", "u_projectionview", "u_model", "u_time", "u_random", "u_drawable_size" }
+standard_uniforms = { "u_transform", "u_projection", "u_view", "u_projectionview", "u_model", "u_time", "u_random", "u_drawable_size", "u_pixels_per_unit" }
 
 
 _types = """

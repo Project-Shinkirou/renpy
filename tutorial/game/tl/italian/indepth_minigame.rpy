@@ -145,4 +145,3 @@ translate italian strings:
     # game/indepth_minigame.rpy:263
     old "No thanks."
     new "No, grazie."
-

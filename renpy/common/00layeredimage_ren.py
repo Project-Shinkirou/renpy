@@ -133,9 +133,8 @@ def resolve_at(at: RawBlock | Transform | Iterable[Transform]) -> tuple[Transfor
     Turns an ATL RawBlock, or a Transform, or an iterable of Transforms,
     into a tuple of transforms.
     """
-    if isinstance(at, RawBlock):
-        return (ATLTransform(at),)
-    return renpy.easy.to_tuple(at)
+    rv = renpy.easy.to_tuple(at)
+    return tuple(ATLTransform(i) if isinstance(i, RawBlock) else i for i in rv)
 
 
 class When(python_object):
@@ -414,6 +413,11 @@ class Condition(Layer):
         If not None, this should be a displayable that is displayed when
         the condition is true.
 
+    `nested`
+        If not None, this should be a :class:`ConditionGroup`, giving a
+        nested if/elif/else statement that is displayed, in place of `image`,
+        when the condition is true.
+
     `when`
         A string containing a ``when`` expression, described in the :ref:`when` section.
         The condition is only evaluated when the expression is satisfied by
@@ -430,13 +434,19 @@ class Condition(Layer):
 
     at = []
 
-    def __init__(self, condition, image, **kwargs):
+    def __init__(self, condition, image=None, *, nested=None, **kwargs):
         super().__init__(**kwargs)
 
         self.condition = condition
         self.image = image
+        self.nested = nested
 
     def apply_format(self, li: "LayeredImage"):
+        if self.nested is not None:
+            self.nested.apply_format(li)
+
+            return
+
         self.image = self.wrap(
             li.format(
                 what=f"Condition ({self.condition})",
@@ -444,13 +454,25 @@ class Condition(Layer):
             )
         )
 
+    def branch_displayable(self, attributes):
+        """
+        Returns the displayable shown when the condition is true. When the
+        branch is a nested if statement, this resolves it against the
+        current attribute pool and wraps it in this layer's transforms.
+        """
+
+        if self.nested is not None:
+            return self.wrap(self.nested.get_displayable(attributes))
+
+        return self.image
+
     def get_displayable(self, attributes):
         if not self.check(attributes):
             return None
 
         return ConditionSwitch(
             self.condition,
-            self.image,
+            self.branch_displayable(attributes),
             None,
             Null(),
             predict_all=predict_all,
@@ -485,7 +507,7 @@ class ConditionGroup(Layer):
                 continue
 
             args.append(i.condition)
-            args.append(i.image)
+            args.append(i.branch_displayable(attributes))
 
         args.append(None)
         args.append(Null())
@@ -736,20 +758,28 @@ class LayeredImage(object):
             args.args = tuple(unknown)
             args.extraneous()
 
-        if unknown and config.developer:
-            message = [" ".join(args.name), "unknown attributes:", " ".join(sorted(unknown))]
+        if unknown:
+            args = args.copy()
+            args.args = tuple(unknown)
 
-            text = Text(
-                "\n".join(message),
-                size=16,
-                xalign=0.5,
-                yalign=0.5,
-                textalign=0.5,
-                color="#fff",
-                outlines=[(1, "#0008", 0, 0)],
-            )
+            args.extraneous()
 
-            rv = Fixed(rv, text, fit_first=True)
+            # If execution reaches here, no exception was raised.
+
+            if config.developer:
+                message = [" ".join(args.name), "unknown attributes:", " ".join(sorted(unknown))]
+
+                text = Text(
+                    "\n".join(message),
+                    size=16,
+                    xalign=0.5,
+                    yalign=0.5,
+                    textalign=0.5,
+                    color="#fff",
+                    outlines=[(1, "#0008", 0, 0)],
+                )
+
+                rv = Fixed(rv, text, fit_first=True)
 
         rv = At(rv, *self.at)
 
@@ -833,7 +863,7 @@ def parse_property(
         l.revert(check)
         return 0
 
-    if (name in final_properties) or (name in expr_properties):
+    if ((name in final_properties) or (name in expr_properties)) and (name != "at"):
         l.error(f"Duplicate property: {name}")
 
     if name in ("auto", "default", "multiple"):
@@ -849,12 +879,18 @@ def parse_property(
             expr_properties[name] = l.require(l.simple_expression)
     elif name == "at":
         if l.keyword("transform"):
+            if "at" in final_properties:
+                l.error("Duplicate property: at transform")
+
             l.require(":")
             l.expect_eol()
             l.expect_block("ATL")
             final_properties[name] = parse_atl(l.subblock_lexer())
             return 2
         else:
+            if "at" in expr_properties:
+                l.error("Duplicate property: at")
+
             expr_properties[name] = l.require(l.comma_expression)
     else:
         expr_properties[name] = l.require(l.simple_expression)
@@ -979,6 +1015,20 @@ def parse_attribute(l):
     return ra
 
 
+def merge_properties(final_properties: dict, expr_properties: dict) -> dict:
+
+    eval_properties = {k: eval(v) for k, v in expr_properties.items()}
+    rv = final_properties | eval_properties
+
+    if "at" in final_properties and "at" in expr_properties:
+        expr_at = eval_properties["at"]
+        final_at = final_properties["at"]
+
+        rv["at"] = renpy.easy.to_tuple(expr_at) + (final_at,)
+
+    return rv
+
+
 class RawAttributeGroup(renpy.object.Object):
     __version__ = 1
 
@@ -997,7 +1047,7 @@ class RawAttributeGroup(renpy.object.Object):
         self.expr_properties = {}
 
     def execute(self):
-        properties = self.final_properties | {k: eval(v) for k, v in self.expr_properties.items()}
+        properties = merge_properties(self.final_properties, self.expr_properties)
 
         auto = properties.pop("auto", False)
         variant = properties.get("variant", None)
@@ -1111,22 +1161,51 @@ def parse_group(l, li_name):
 
 
 class RawCondition(renpy.object.Object):
-    __version__ = 1
+    __version__ = 2
 
     def after_upgrade(self, version: int):
         if version < 1:
             self.expr_properties = self.properties  # type: ignore
             self.final_properties = {}
 
+        if version < 2:
+            self.nested = None
+
     def __init__(self, condition):
         self.condition = condition
         self.image: Imageable = None
+        self.nested: RawConditionGroup | None = None
         self.final_properties = {}
         self.expr_properties = {}
 
     def execute(self):
-        properties = self.final_properties | {k: eval(v) for k, v in self.expr_properties.items()}
+        properties = merge_properties(self.final_properties, self.expr_properties)
+
+        if self.nested is not None:
+            groups = self.nested.execute()
+
+            # A branch is a single displayable, so a nested statement that
+            # expands to several groups has nowhere to put the rest.
+            if len(groups) > 1:
+                raise Exception(
+                    f"The nested if statement under {self.condition!r} expands to more than one "
+                    "group of conditions, which can't be shown inside a single branch."
+                )
+
+            return [Condition(self.condition, nested=groups[0], **properties)]
+
         return [Condition(self.condition, resolve_image(self.image), **properties)]
+
+
+def describe_branch_content(rv: RawCondition):
+    """
+    Describes what an if/elif/else branch has been given, for error messages.
+    """
+
+    if rv.nested is not None:
+        return "a nested if statement"
+
+    return f"{rv.image}"
 
 
 def parse_condition(l, need_expr):
@@ -1154,6 +1233,17 @@ def parse_condition(l, need_expr):
         #     ll.expect_noblock("pass")
         #     continue
 
+        if ll.keyword("if"):
+            if rv.image is not None or rv.nested is not None:
+                ll.error(
+                    "An if, elif or else statement can only have one displayable, two found : "
+                    f"a nested if statement and {describe_branch_content(rv)}."
+                )
+
+            rv.nested = parse_conditions(ll)
+
+            continue
+
         got_block = False
 
         while True:
@@ -1166,9 +1256,10 @@ def parse_condition(l, need_expr):
 
             displayable = parse_displayable(ll)
             if displayable is not None:
-                if rv.image is not None:
+                if rv.image is not None or rv.nested is not None:
                     ll.error(
-                        f"An if, elif or else statement can only have one displayable, two found : {displayable} and {rv.image}."
+                        "An if, elif or else statement can only have one displayable, two found : "
+                        f"{displayable} and {describe_branch_content(rv)}."
                     )
 
                 rv.image = displayable
@@ -1184,8 +1275,8 @@ def parse_condition(l, need_expr):
             ll.expect_noblock("if/elif/else properties")
             ll.expect_eol()
 
-    if rv.image is None:
-        l.error("An if, elif or else statement must have a displayable.")
+    if rv.image is None and rv.nested is None:
+        l.error("An if, elif or else statement must have a displayable or a nested if statement.")
 
     return rv
 
@@ -1235,7 +1326,7 @@ class RawAlways(renpy.object.Object):
 
     def execute(self):
         image = resolve_image(self.image)
-        properties = self.final_properties | {k: eval(v) for k, v in self.expr_properties.items()}
+        properties = merge_properties(self.final_properties, self.expr_properties)
         return [Always(image, **properties)]
 
 
@@ -1323,7 +1414,7 @@ class RawLayeredImage(renpy.object.Object):
         self.expr_properties = {}
 
     def execute(self):
-        properties = self.final_properties | {k: eval(v) for k, v in self.expr_properties.items()}
+        properties = merge_properties(self.final_properties, self.expr_properties)
 
         l = []
         for i in self.children:
@@ -1436,6 +1527,7 @@ renpy.register_statement(
     lint=lint_layeredimage,
     init=True,
     block=True,
+    strict_expression=True,
 )
 
 
@@ -1507,7 +1599,12 @@ class LayeredImageProxy(object):
         return self.filter_attributes(self.image._choose_attributes(tag, attributes, optional))
 
     def _list_attributes(self, tag, attributes):
-        return self.filter_attributes(self.image._list_attributes(tag, attributes))
+        rv = self.filter_attributes(self.image._list_attributes(tag, attributes))
+
+        if rv is None:
+            return None
+
+        return list(rv)
 
 
 renpy.store.Attribute = Attribute

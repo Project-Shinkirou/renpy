@@ -19,18 +19,13 @@
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-from __future__ import division, absolute_import, with_statement, print_function, unicode_literals
-from renpy.compat import PY2, basestring, bchr, bord, chr, open, pystr, range, round, str, tobytes, unicode  # *
-
-from typing import Tuple, List, Dict, Set, Optional, Iterable, Any
-
+import gc
+import json
+import linecache
 import os
 import sys
 import time
 import zipfile
-import gc
-import linecache
-import json
 
 import renpy
 import renpy.game as game
@@ -85,7 +80,7 @@ def run(restart):
         renpy.pyanalysis.save_cache()
         log_clock("Save pyanalysis")
 
-        renpy.game.script.save_bytecode()
+        renpy.python.compile_cache.save()
         log_clock("Save bytecode")
 
     # Handle arguments and commands.
@@ -166,11 +161,12 @@ def choose_variants():
         renpy.config.variants.insert(0, "mobile")  # type: ignore
         renpy.config.variants.insert(0, "android")  # type: ignore
 
-        import android  # type: ignore
         import math
-        import renpy.pygame as pygame
 
+        import android  # type: ignore
         from jnius import autoclass  # type: ignore
+
+        import renpy.pygame as pygame
 
         # Manufacturer/Model-specific variants.
         try:
@@ -214,7 +210,7 @@ def choose_variants():
         diag = math.hypot(info.current_w, info.current_h) / android.get_dpi()  # type: ignore
         print("Screen diagonal is", diag, "inches.")
 
-        if diag >= 6:
+        if diag >= 6.95:
             renpy.config.variants.insert(0, "tablet")  # type: ignore
             renpy.config.variants.insert(0, "medium")  # type: ignore
         else:
@@ -245,7 +241,6 @@ def choose_variants():
 
     elif renpy.emscripten:
         import emscripten  # type: ignore
-        import re
 
         # web
         renpy.config.variants.insert(0, "web")  # type: ignore
@@ -371,6 +366,8 @@ def main():
 
     load_build_info()
 
+    renpy.compat.ca.log_certificate_fallback()
+
     log_clock("Early init")
 
     # Initialize the log.
@@ -389,6 +386,9 @@ def main():
 
     renpy.execution.not_infinite_loop(60)
 
+    # Load bytecode from file.
+    renpy.python.compile_cache.load()
+
     # Load the script.
     renpy.game.exception_info = "While loading the script."
     renpy.game.script = renpy.script.Script()
@@ -406,7 +406,6 @@ def main():
     renpy.style.build_styles()
 
     log_clock("Loading error handling")
-
 
     # Load all .rpy files.
     renpy.game.script.load_script()  # sets renpy.game.script.
@@ -436,6 +435,9 @@ def main():
     bridge = sys.modules.get("shinki_renpy_bridge")
     if bridge is not None and bridge.session_active():
         bridge.migrate_saves()
+
+    # Repair the save directory first, as the save token system can create it.
+    renpy.util.repair_directory(renpy.config.savedir)
 
     # Init the save token system.
     renpy.savetoken.init()
@@ -610,6 +612,9 @@ def main():
                 restart = e.reason
 
             finally:
+
+                renpy.display.tts.stop_tts()
+
                 renpy.persistent.update(True)
                 renpy.persistent.save_on_quit_MP()
 

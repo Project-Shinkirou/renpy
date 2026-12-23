@@ -90,6 +90,9 @@ init -1500 python:
         def get_tooltip(self):
             return renpy.display.behavior.get_tooltip(self.actions)
 
+        def get_mouse(self):
+            return renpy.display.behavior.get_mouse(self.actions)
+
         def periodic(self, st):
             return renpy.display.behavior.run_periodic(self.actions, st)
 
@@ -126,7 +129,7 @@ init -1500 python:
             self.expression = expression
 
             if isinstance(expression, Action):
-                for i in ("get_selected", "get_sensitive", "get_tooltip", "periodic", "unhovered", "alt"):
+                for i in ("get_selected", "get_sensitive", "get_tooltip", "get_mouse", "periodic", "unhovered", "alt"):
                     setattr(self, i, getattr(expression, i, None))
 
         def __call__(self):
@@ -163,7 +166,7 @@ init -1500 python:
             self.expression = expression
 
             if isinstance(expression, Action):
-                for i in ("get_selected", "get_sensitive", "get_tooltip", "periodic", "unhovered", "alt"):
+                for i in ("get_selected", "get_sensitive", "get_tooltip", "get_mouse", "periodic", "unhovered", "alt"):
                     setattr(self, i, getattr(expression, i, None))
 
         def __call__(self):
@@ -275,7 +278,8 @@ init -1500 python:
         :doc: other_action
 
         This causes a rollback to an identifier to occur. Rollback
-        identifiers are returned as part of HistoryEntry objects.
+        identifiers are returned as part of HistoryEntry objects, and
+        by :func:`renpy.get_rollback_identifier`.
         """
 
         def __init__(self, identifier):
@@ -431,6 +435,40 @@ init -1500 python:
             return self.language in renpy.known_languages()
 
 
+    @renpy.pure
+    class ChangeResourcePathTranslation(Action, DictEquality):
+        """
+        :doc: language_action
+
+        Changes the translated path used for resources beneath `path`.
+
+        `path`
+            A resource path prefix, including any directory supplied when the
+            resource is loaded. For example, audio loaded from
+            :func:`renpy.music.play` uses an ``audio/`` prefix.
+
+        `translation`
+            The translated path prefix to use. If None, the mapping is removed
+            and the normal global-language lookup is restored.
+        """
+
+        def __init__(self, path, translation):
+            self.path = path
+            self.translation = translation
+
+        def __call__(self):
+            if self.translation is None:
+                _preferences.resource_path_translations.pop(self.path, None)
+            else:
+                _preferences.resource_path_translations[self.path] = self.translation
+
+            renpy.free_memory()
+            renpy.restart_interaction()
+
+        def get_selected(self):
+            return _preferences.resource_path_translations.get(self.path) == self.translation
+
+
     #########################################################################
 
     # Transitions used when entering and leaving replays.
@@ -465,7 +503,7 @@ init -1500 python:
                 return
 
             if config.enter_replay_transition:
-                renpy.transition(config.enter_replay_transition)
+                renpy.transition(config.enter_replay_transition, priority=1)
 
             renpy.call_replay(self.label, self.scope)
 
@@ -639,6 +677,9 @@ init -1500 python:
             is already selected. If false (the default), the prompt
             will not be displayed if the `yes` action is selected.
 
+        `screen`
+            If provided, this screen will be used instead of the default screen.
+
         Additional keyword arguments not beginning with _ are passed to
         the screen.
 
@@ -650,19 +691,21 @@ init -1500 python:
 
 
         kwargs = { }
+        screen = None
 
-        def __init__(self, prompt, yes, no=None, confirm_selected=False, **kwargs):
+        def __init__(self, prompt, yes, no=None, confirm_selected=False, screen=None, **kwargs):
             self.prompt = prompt
             self.yes = yes
             self.no = no
             self.confirm_selected = confirm_selected
+            self.screen = screen
             self.kwargs = kwargs
 
         def __call__(self):
             if self.get_selected() and not self.confirm_selected:
                 return renpy.run(self.yes)
 
-            return layout.yesno_screen(self.prompt, self.yes, self.no, **self.kwargs)
+            return layout.yesno_screen(self.prompt, self.yes, self.no, self.screen, **self.kwargs)
 
         def get_sensitive(self):
             if self.yes is None:
@@ -675,6 +718,9 @@ init -1500 python:
 
         def get_tooltip(self):
             return renpy.display.behavior.get_tooltip(self.yes)
+
+        def get_mouse(self):
+            return renpy.display.behavior.get_mouse(self.yes)
 
     @renpy.pure
     class Scroll(Action, DictEquality):
@@ -803,7 +849,7 @@ init -1500 python:
             import subprocess
 
             try:
-                directory = renpy.fsencode(self.directory)
+                directory = self.directory
 
                 if renpy.windows:
                     os.startfile(directory)

@@ -743,4 +743,3 @@ translate italian strings:
     # game/tutorial_screen_displayables.rpy:40
     old "That's all for now."
     new "Questo è tutto per ora."
-

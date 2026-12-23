@@ -21,72 +21,65 @@
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-import sys
 import os
+import sys
+from pathlib import Path
+
+from scripts import generate_styles, setuplib
+from scripts.setuplib import cython, env, generate_all_cython, generate_setup_files
 
 # Change to the directory containing this file.
-BASE = os.path.abspath(os.path.dirname(sys.argv[0]))
-os.chdir(BASE)
+BASE = Path(__file__).resolve().parent
 
-SCRIPTS = os.path.join(BASE, 'scripts')
-sys.path.insert(0, SCRIPTS)
-
-import setuplib
-from setuplib import windows, library, cython, find_unnecessary_gen, generate_all_cython, env
-
-import generate_styles
 
 def main():
+    os.chdir(BASE)
 
     setuplib.init()
-    setuplib.check_imports(SCRIPTS, "setuplib.py", "generate_styles.py")
+    with setuplib._build_lock(Path("tmp/.cython.lock")):
+        _build()
+
+
+def _build():
+    setuplib.check_imports(BASE / "scripts", "setuplib.py", "generate_styles.py")
 
     generate_styles.generate()
 
     # These control the level of optimization versus debugging.
-    setuplib.extra_compile_args = [ "-Wno-unused-function" ]
-    setuplib.extra_link_args = [ ]
-
-    pkgconfig_packages = """
-    libavformat
-    libavcodec
-    libavutil
-    libswresample
-    libswscale
-    harfbuzz
-    freetype2
-    fribidi
-    sdl2
-    """
-
-    library("avformat")
-    library("avcodec")
-    library("avutil")
-    library("swresample")
-    library("swscale")
-    library("harfbuzz")
-    library("freetype")
-    library("fribidi")
-    library("SDL2_image")
-    library("SDL2")
-    library("png")
-    library("jpeg")
-    library("z")
-
-    if windows:
-        setuplib.extra_compile_args.append("-fno-strict-aliasing")
-        library("comdlg32")
-        library("ole32")
-
-    cubism = os.environ.get("CUBISM", None)
-    if cubism:
-        setuplib.include_dirs.append("{}/Core/include".format(cubism))
-
-    pkgconfig_packages = "assimp\n" + pkgconfig_packages
-    library("assimp")
+    setuplib.extra_compile_args = ["-Wno-unused-function"]
+    setuplib.extra_link_args = []
 
     # src/ directory.
-    cython("_renpy", [ "src/IMG_savepng.c", "src/core.c" ])
+    cython("_renpy", ["src/core.c"], packages="sdl3 libpng")
+
+    # renpy.pygame
+    cython("renpy.pygame.iostream", packages="sdl3")
+    cython("renpy.pygame.locals", packages="sdl3")
+    cython(
+        "renpy.pygame.image",
+        ["src/pygame/write_png.c"],
+        packages="sdl3-image libpng sdl3",
+    )
+    cython("renpy.pygame.controller", packages="sdl3")
+    cython("renpy.pygame.joystick", packages="sdl3")
+    cython("renpy.pygame.time", packages="sdl3")
+    cython("renpy.pygame.power", packages="sdl3")
+    cython("renpy.pygame.transform", source=["src/pygame/SDL3_rotozoom.c"], packages="sdl3")
+    cython("renpy.pygame.scrap", packages="sdl3")
+    cython("renpy.pygame.key", packages="sdl3")
+    cython("renpy.pygame.mouse", packages="sdl3")
+    cython("renpy.pygame.event", packages="sdl3")
+    cython("renpy.pygame.display", packages="sdl3", define_macros=[("SDL_MAIN_HANDLED", None)])
+    cython("renpy.pygame.color", packages="sdl3")
+    cython("renpy.pygame.rect", packages="sdl3")
+    cython("renpy.pygame.error", packages="sdl3")
+    cython("renpy.pygame.surface", ["src/pygame/surface_deallocation.c"], packages="sdl3")
+    cython("renpy.pygame.draw", packages="sdl3")
+    cython(
+        "renpy.pygame.gfxdraw",
+        source=["src/pygame/SDL3_gfxPrimitives.c", "src/pygame/SDL3_rotozoom.c"],
+        packages="sdl3",
+    )
 
     # renpy
     cython("renpy.astsupport")
@@ -95,85 +88,84 @@ def main():
     cython("renpy.pydict")
     cython("renpy.style")
     cython("renpy.encryption")
-    cython("renpy.tfd", [ "src/tinyfiledialogs/tinyfiledialogs.c" ])
+    cython(
+        "renpy.tfd",
+        ["src/tinyfiledialogs/tinyfiledialogs.c"],
+        windows_libraries=["ole32", "comdlg32"],
+        setup_filename="Setup.tfd",
+    )
 
     # renpy.audio
-    cython("renpy.audio.renpysound", [ "src/renpysound_core.c", "src/ffmedia.c" ],
-        compile_args=[ "-Wno-deprecated-declarations" ] if ("RENPY_FFMPEG_NO_DEPRECATED_DECLARATIONS" in os.environ) else [ ])
+    cython(
+        "renpy.audio.renpysound",
+        ["src/renpysound_core.c", "src/ffmedia.c"],
+        compile_args=[] if "RENPY_FFMPEG_DEPRECATED_DECLARATIONS" in os.environ else ["-Wno-deprecated-declarations"],
+        packages="libavformat libavcodec libavutil libswresample libswscale sdl3",
+    )
 
     cython("renpy.audio.filter")
 
     # renpy.styledata
     cython("renpy.styledata.styleclass")
-    cython("renpy.styledata.stylesets")
 
     for p in generate_styles.prefixes:
-        cython("renpy.styledata.style_{}functions".format(p), pyx=setuplib.gen + "/style_{}functions.pyx".format(p))
+        cython(f"renpy.styledata.style_{p}functions")
 
     # renpy.display
     cython("renpy.display.matrix")
     cython("renpy.display.render")
-    cython("renpy.display.accelerator")
+    cython("renpy.display.accelerator", packages="sdl3")
     cython("renpy.display.quaternion")
 
     # renpy.uguu
-    cython("renpy.uguu.gl")
-    cython("renpy.uguu.uguu")
+    cython("renpy.uguu.gl", packages="sdl3")
+    cython("renpy.uguu.uguu", packages="sdl3")
 
     # renpy.gl2
-    cython("renpy.gl2.gl2mesh")
-    cython("renpy.gl2.gl2mesh2")
-    cython("renpy.gl2.gl2mesh3")
-    cython("renpy.gl2.gl2polygon")
-    cython("renpy.gl2.gl2model")
-    cython("renpy.gl2.gl2draw")
-    cython("renpy.gl2.gl2texture")
-    cython("renpy.gl2.gl2uniform")
-    cython("renpy.gl2.gl2shader")
+    cython("renpy.gl2.gl2mesh", packages="sdl3")
+    cython("renpy.gl2.gl2mesh2", packages="sdl3")
+    cython("renpy.gl2.gl2mesh3", packages="sdl3")
+    cython("renpy.gl2.gl2polygon", packages="sdl3")
+    cython("renpy.gl2.gl2model", packages="sdl3")
+    cython("renpy.gl2.gl2draw", packages="sdl3")
+    cython("renpy.gl2.gl2texture", packages="sdl3")
+    cython("renpy.gl2.gl2uniform", packages="sdl3")
+    cython("renpy.gl2.gl2physics", packages="sdl3")
+    cython("renpy.gl2.gl2shader", packages="sdl3")
+    cython("renpy.gl2.gl2statecache", packages="sdl3")
 
-    if cubism:
-        cython("renpy.gl2.live2dmodel", [ "src/live2dcsm.c" ])
+    if cubism := os.environ.get("CUBISM", None):
+        cython(
+            "renpy.gl2.live2dmodel",
+            ["src/live2dcsm.c"],
+            include_dirs=[f"{cubism}/Core/include"],
+            packages="sdl3",
+        )
 
-    cython("renpy.gl2.assimp", [ "src/assimpio.cc" ], language="c++")
+    cython(
+        "renpy.gl2.assimp",
+        ["src/assimpio.c"],
+        packages="assimp sdl3",
+    )
 
     # renpy.text
     cython("renpy.text.textsupport")
     cython("renpy.text.texwrap")
-    cython("renpy.text.ftfont", [ "src/ftsupport.c", "src/ttgsubtable.c" ])
-    cython("renpy.text.hbfont", [ "src/ftsupport.c" ])
-    cython("renpy.text.bidi", [ "src/renpybidicore.c" ])
-
-    # renpy.pygame
-    cython("renpy.pygame.error")
-    cython("renpy.pygame.color")
-    cython("renpy.pygame.controller")
-    cython("renpy.pygame.rect")
-    cython("renpy.pygame.rwobject")
-    cython("renpy.pygame.surface", source=[ "src/pygame/alphablit.c" ])
-    cython("renpy.pygame.display")
-    cython("renpy.pygame.event")
-    cython("renpy.pygame.locals")
-    cython("renpy.pygame.key")
-    cython("renpy.pygame.mouse")
-    cython("renpy.pygame.joystick")
-    cython("renpy.pygame.power")
-    cython("renpy.pygame.pygame_time")
-    cython("renpy.pygame.image", source=[ "src/pygame/write_jpeg.c", "src/pygame/write_png.c" ])
-    cython("renpy.pygame.transform", source=[ "src/pygame/SDL2_rotozoom.c" ])
-    cython("renpy.pygame.gfxdraw", source=[ "src/pygame/SDL_gfxPrimitives.c" ])
-    cython("renpy.pygame.draw")
-    cython("renpy.pygame.scrap")
+    cython("renpy.text.ftfont", ["src/ftsupport.c", "src/ttgsubtable.c"], packages="freetype2 harfbuzz sdl3")
+    cython("renpy.text.hbfont", ["src/ftsupport.c"], packages="freetype2 harfbuzz sdl3")
+    cython("renpy.text.bidi", ["src/renpybidicore.c"], packages="fribidi")
 
     generate_all_cython()
-    find_unnecessary_gen()
+    generate_setup_files()
 
-    pkgconfig_packages = pkgconfig_packages.replace("\n", " ").strip()
+    if len(sys.argv) >= 2 and sys.argv[1] == "generate":
+        return
 
     env("CC")
     env("LD")
     env("CXX")
-    env("CFLAGS", f"pkg-config --cflags {pkgconfig_packages}")
-    env("LDFLAGS", f"pkg-config --libs {pkgconfig_packages}")
+    env("CFLAGS")
+    env("LDFLAGS")
 
     setuplib.setup("renpy", "8.99.99")
 

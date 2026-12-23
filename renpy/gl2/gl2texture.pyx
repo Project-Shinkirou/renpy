@@ -26,12 +26,12 @@ from __future__ import print_function
 DEF ANGLE = False
 
 
-from sdl2 cimport *
-
-from renpy.pygame.surface cimport PySurface_AsSurface
+from renpy.pygame.sdl cimport *
+from renpy.pygame.surface cimport Surface
 
 from libc.stdlib cimport malloc, free
 from libc.string cimport memcpy
+from cpython.pycapsule cimport PyCapsule_GetPointer, PyCapsule_IsValid
 
 import sys
 import time
@@ -41,13 +41,23 @@ import math
 
 import renpy
 from renpy.uguu.gl cimport *
-from renpy.gl2.gl2draw cimport GL2Draw
+from renpy.gl2.gl2draw cimport GL2Draw, clear_color_buffer
 
 from renpy.gl2.gl2mesh cimport Mesh
 from renpy.gl2.gl2mesh2 cimport Mesh2
 from renpy.gl2.gl2model cimport GL2Model
 
 from renpy.display.matrix cimport Matrix
+from renpy.gl2.gl2statecache cimport GLStateCache
+
+cdef extern from "ffmedia.h":
+    ctypedef struct MediaVideoYUV:
+        int width
+        int height
+        unsigned char *y
+        unsigned char *uv
+        int full_range
+        int bt709
 
 # This has different names in GL and GLES, but the same value.
 cdef GLenum RGBA8 = 0x8058
@@ -55,6 +65,12 @@ cdef GLenum RGBA8 = 0x8058
 # An extension here,
 cdef GLenum TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
 cdef GLenum MAX_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FF
+
+# Texture swizzle parameters (GL 3.3 / GLES 3.0).
+cdef GLenum TEXTURE_SWIZZLE_R = 0x8E42
+cdef GLenum TEXTURE_SWIZZLE_G = 0x8E43
+cdef GLenum TEXTURE_SWIZZLE_B = 0x8E44
+cdef GLenum TEXTURE_SWIZZLE_A = 0x8E45
 
 ################################################################################
 
@@ -68,19 +84,43 @@ cdef class TextureLoader:
         self.draw = draw
 
     def init(self):
-
-        if self.allocated:
-            self.quit()
+        """
+        Prepares this loader to load textures into the current context. This is
+        called after the context is created, and after each full reset. It
+        keeps track of existing textures, which new_context forgets if the
+        context was replaced.
+        """
 
         self.ftl_program = self.draw.shader_cache.get(("renpy.ftl",))
+
+        self.max_anisotropy = 1.0
+        glGetFloatv(MAX_TEXTURE_MAX_ANISOTROPY_EXT, &self.max_anisotropy)
+
+    def new_context(self):
+        """
+        Called right after the OpenGL context has been replaced, once the
+        textures that could be freed have been deleted in the old context.
+
+        Forgets the texture numbers of the old context without deleting them, as
+        the old textures are gone and their numbers may name textures in the new
+        context.
+        """
+
+        self.generation += 1
 
         self.allocated = set()
         self.free_list = [ ]
         self.total_texture_size = 0
-        self.texture_load_queue = weakref.WeakSet()
 
-        self.max_anisotropy = 1.0
-        glGetFloatv(MAX_TEXTURE_MAX_ANISOTROPY_EXT, &self.max_anisotropy)
+        self.dequeue_textures()
+
+    def dequeue_textures(self):
+        """
+        Empties the queue of textures to load ahead of time. A texture still
+        waiting to be loaded is loaded when it's drawn instead.
+        """
+
+        self.texture_load_queue = weakref.WeakSet()
 
     def quit(self):
         """
@@ -219,9 +259,16 @@ cdef class TextureLoader:
     def cleanup(self):
         """
         This is called once per frame, to free textures that are no longer used.
+
+        With no OpenGL context current, the deletions couldn't take effect, so
+        the textures stay queued: they're deleted once the context is current
+        again, or forgotten by new_context if it was replaced.
         """
 
         cdef GLuint texnums[1]
+
+        if self.free_list and SDL_GL_GetCurrentContext() == NULL:
+            return
 
         for texture_number in self.free_list:
             texnums[0] = texture_number
@@ -282,6 +329,12 @@ cdef class GLTexture(GL2Model):
         # Used for loading surfaces.
         self.surface = None
 
+        # The oversample this was rendered at, when created by from_render.
+        self.render_oversample = None
+
+        # How to transform texture coordinates into this texture, if it was cropped.
+        self.to_crop = (0.0, 0.0, 1.0, 1.0)
+
         # Update the loader.
         self.loader = loader
 
@@ -293,6 +346,7 @@ cdef class GLTexture(GL2Model):
 
         # States used by gl2unfiorm.
         self.wrap_s = GL_CLAMP_TO_EDGE
+        self.wrap_r = GL_CLAMP_TO_EDGE
         self.wrap_t = GL_CLAMP_TO_EDGE
         self.anisotropy = loader.max_anisotropy
         self.mag_filter = GL_LINEAR
@@ -303,9 +357,8 @@ cdef class GLTexture(GL2Model):
         if renpy.emscripten and generate:
             # Generate a texture name to access video frames for web
             glGenTextures(1, &number)
-            self.number = number
+            self.set_number(number)
             self.loaded = True
-            self.loader.allocated.add(self.number)
             self.mesh = Mesh2.texture_rectangle(
                 0.0, 0.0, width, height,
                 0.0, 0.0, 1.0, 1.0,
@@ -349,6 +402,58 @@ cdef class GLTexture(GL2Model):
 
         self.loader.texture_load_queue.add(self)
 
+    cdef bint from_yuv_plane_pointer(GLTexture self, const unsigned char *data, int width, int height, GLenum format, bint mipmap):
+        """Uploads one tightly packed 8-bit video plane as a 2D texture."""
+
+        cdef GLuint texture
+        cdef bint two_components = (format == GL_LUMINANCE_ALPHA)
+
+        glGenTextures(1, &texture)
+        glBindTexture(GL_TEXTURE_2D, texture)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+
+        if self.loader.draw.state_cache.core_profile:
+            glTexParameteri(GL_TEXTURE_2D, TEXTURE_SWIZZLE_R, GL_RED)
+            glTexParameteri(GL_TEXTURE_2D, TEXTURE_SWIZZLE_G, GL_RED)
+            glTexParameteri(GL_TEXTURE_2D, TEXTURE_SWIZZLE_B, GL_RED)
+            glTexParameteri(GL_TEXTURE_2D, TEXTURE_SWIZZLE_A, GL_GREEN if two_components else GL_ONE)
+
+            format = GL_RG if two_components else GL_RED
+
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
+        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, format, GL_UNSIGNED_BYTE, data)
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
+
+        self.set_number(texture)
+        self.width = width
+        self.height = height
+        self.texture_width = width
+        self.texture_height = height
+        self.properties = {
+            "mipmap": mipmap,
+            "movie_yuv": True,
+            "movie_yuv_components": 2 if two_components else 1,
+        }
+        self.mesh = Mesh2.texture_rectangle(0.0, 0.0, width, height, 0.0, 0.0, 1.0, 1.0)
+        texture_size = width * height * self.properties["movie_yuv_components"]
+        if mipmap:
+            texture_size = int(texture_size * 1.34)
+        self.loader.total_texture_size += texture_size
+
+        self.mipmap_texture(texture, width, height, self.properties)
+        if mipmap:
+            self.min_filter = GL_LINEAR_MIPMAP_NEAREST
+            self.default_min_filter = self.min_filter
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, self.min_filter)
+
+        self.loaded = True
+        self.surface = None
+        return True
+
     def from_render(GLTexture self, what, properties, oversample=1.0):
         """
         This renders `what` to this texture.
@@ -358,6 +463,8 @@ cdef class GLTexture(GL2Model):
             "mipmap" : self.should_have_mipmaps(properties),
             "pixel_perfect" : properties.get("pixel_perfect", False),
             }
+
+        self.render_oversample = oversample
 
         cw, ch = size = what.get_size()
 
@@ -412,21 +519,19 @@ cdef class GLTexture(GL2Model):
 
         # Clear the screen.
         glClearColor(0.0, 0.0, 0.0, 0.0)
-        glClear(GL_COLOR_BUFFER_BIT)
+        clear_color_buffer(0, 0, tw, th)
 
         # Set up the default modes.
         glEnable(GL_BLEND)
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
 
-        renpy.gl2.gl2draw.draw_render(what, tw, th, transform, invert_front_face=True)
+        renpy.gl2.gl2draw.draw_render(what, tw, th, transform, draw.state_cache, invert_front_face=True)
 
         glBindTexture(GL_TEXTURE_2D, premultiplied)
         glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, tw, th, 0)
 
         self.mipmap_texture(premultiplied, tw, th, properties)
 
-        self.number = premultiplied
-        self.loader.allocated.add(self.number)
+        self.set_number(premultiplied)
 
         self.loaded = True
 
@@ -436,7 +541,7 @@ cdef class GLTexture(GL2Model):
 
     def load_gltexture(GLTexture self):
         """
-        Loads this texture. When it's loaded, generation and number are set,
+        Loads this texture. When it's loaded, number and generation are set,
         and the texture is ready to use.
         """
 
@@ -451,7 +556,7 @@ cdef class GLTexture(GL2Model):
 
         draw = self.loader.draw
 
-        s = PySurface_AsSurface(self.surface)
+        s = self.surface.sdl_surface
 
         # Generate the old textures.
         glGenTextures(1, &tex)
@@ -483,7 +588,7 @@ cdef class GLTexture(GL2Model):
 
             glGenBuffers(1, &pixel_buffer)
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
-            glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, s.pixels, GL_STATIC_DRAW)
+            glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, s.pixels, GL_STREAM_DRAW)
             glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
             glDeleteBuffers(1, &pixel_buffer)
@@ -500,11 +605,12 @@ cdef class GLTexture(GL2Model):
 
         # Set up the blend mode for premultiplication.
         glEnable(GL_BLEND)
-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ZERO, GL_ONE, GL_ZERO)
+        cdef GLStateCache sc = draw.state_cache
+        sc.set_blend(GL_FUNC_ADD, GL_FUNC_ADD, GL_SRC_ALPHA, GL_ZERO, GL_ONE, GL_ZERO)
 
         # Draw.
         program = self.loader.ftl_program
-        program.draw_ftl(tex, mesh)
+        program.draw_ftl(sc, tex, mesh)
 
         # Create premultiplied.
         self.allocate_texture(premultiplied, self.width, self.height, self.properties)
@@ -517,15 +623,14 @@ cdef class GLTexture(GL2Model):
         glDeleteTextures(1, &tex)
 
         # Store the loaded texture.
-        self.number = premultiplied
-        self.loader.allocated.add(self.number)
+        self.set_number(premultiplied)
 
         self.loaded = True
         self.surface = None
 
     def load_gltexture_premultiplied(GLTexture self):
         """
-        Loads this texture. When it's loaded, generation and number are set,
+        Loads this texture. When it's loaded, number and generation are set,
         and the texture is ready to use.
         """
 
@@ -539,7 +644,7 @@ cdef class GLTexture(GL2Model):
 
         draw = self.loader.draw
 
-        s = PySurface_AsSurface(self.surface)
+        s = self.surface.sdl_surface
 
         glGenTextures(1, &premultiplied)
 
@@ -562,10 +667,9 @@ cdef class GLTexture(GL2Model):
 
             glGenBuffers(1, &pixel_buffer)
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
-            glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, s.pixels, GL_STATIC_DRAW)
+            glBufferData(GL_PIXEL_UNPACK_BUFFER, s.h * s.pitch, s.pixels, GL_STREAM_DRAW)
             glPixelStorei(GL_UNPACK_ROW_LENGTH, s.pitch // 4)
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, <void *> 0)
-            glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)
             glDeleteBuffers(1, &pixel_buffer)
 
         else:
@@ -576,8 +680,7 @@ cdef class GLTexture(GL2Model):
         self.mipmap_texture(premultiplied, self.width, self.height, self.properties)
 
         # Store the loaded texture.
-        self.number = premultiplied
-        self.loader.allocated.add(self.number)
+        self.set_number(premultiplied)
 
         self.loaded = True
         self.surface = None
@@ -632,7 +735,7 @@ cdef class GLTexture(GL2Model):
 
         while True:
 
-            glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL)
 
             if tw == 1 and th == 1:
                 break
@@ -663,7 +766,9 @@ cdef class GLTexture(GL2Model):
         if tw == 0 or th == 0:
             return
 
-        glHint(GL_GENERATE_MIPMAP_HINT, GL_NICEST)
+        if not self.loader.draw.state_cache.core_profile:
+            glHint(GL_GENERATE_MIPMAP_HINT, GL_NICEST)
+
         glGenerateMipmap(GL_TEXTURE_2D)
 
     def add_mipmap(self):
@@ -684,12 +789,29 @@ cdef class GLTexture(GL2Model):
         self.default_min_filter = self.min_filter
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, self.min_filter)
 
+    cdef void set_number(GLTexture self, GLuint number):
+        """
+        Records `number` as the OpenGL texture this object represents, created
+        in the loader's current generation.
+        """
+
+        self.number = number
+        self.generation = self.loader.generation
+        self.loader.allocated.add(number)
+
     def __del__(self):
         try:
-            if self.loaded:
+            # A texture from an old context was forgotten by new_context, and
+            # its number may now name a texture in the new context.
+            if self.loaded and self.generation == self.loader.generation:
                 self.loader.free_list.append(self.number)
 
-                if self.has_mipmaps():
+                if self.properties.get("movie_yuv", False):
+                    texture_size = self.width * self.height * self.properties["movie_yuv_components"]
+                    if self.has_mipmaps():
+                        texture_size = int(texture_size * 1.34)
+                    self.loader.total_texture_size -= texture_size
+                elif self.has_mipmaps():
                     self.loader.total_texture_size -= int(self.width * self.height * 4 * 1.34)
                 else:
                     self.loader.total_texture_size -= int(self.width * self.height * 4)
@@ -725,3 +847,95 @@ class Texture(GLTexture):
     """
 
     pass
+
+
+yuv_rgb_uniform_cache = {}
+
+def yuv_rgb_uniforms(bint full_range, bint bt709):
+    """
+    Returns (matrix, offset) mapping a raw (y, u, v) sample, chroma biased
+    by +0.5, directly to rgb.
+    """
+
+    rv = yuv_rgb_uniform_cache.get((full_range, bt709))
+
+    if rv is not None:
+        return rv
+
+    if bt709: # Rec. 709 used for high definition.
+        rows = ((1.0, 0.0, 1.5748), (1.0, -0.187324, -0.468124), (1.0, 1.8556, 0.0))
+    else: # Rec. 601 used for standard definition.
+        rows = ((1.0, 0.0, 1.402), (1.0, -0.344136, -0.714136), (1.0, 1.772, 0.0))
+
+    if full_range:
+        luma_scale = 1.0
+        chroma_scale = 1.0
+        luma_offset = 0.0
+    else: # Studio swing puts luma in 16-235 and chroma in 16-240, of 0-255.
+        luma_scale = 255.0 / 219.0
+        chroma_scale = 255.0 / 224.0
+        luma_offset = -16.0 / 255.0 * luma_scale
+
+    chroma_offset = -0.5 * chroma_scale
+
+    elements = [ ]
+    offset = [ ]
+
+    for r in rows:
+        elements.extend((r[0] * luma_scale, r[1] * chroma_scale, r[2] * chroma_scale))
+        offset.append(r[0] * luma_offset + (r[1] + r[2]) * chroma_offset)
+
+    rv = (Matrix(elements), tuple(offset))
+    yuv_rgb_uniform_cache[(full_range, bt709)] = rv
+
+    return rv
+
+
+def load_yuv420_frame(frame, mipmap=False):
+    """Creates a two-plane model whose fragment shader performs YUV conversion."""
+
+    cdef MediaVideoYUV *video_frame
+    cdef int width
+    cdef int height
+    cdef int chroma_width
+    cdef int chroma_height
+    cdef GLTexture y_texture
+    cdef GLTexture uv_texture
+
+    if not PyCapsule_IsValid(frame, b"renpy.videoyuv"):
+        return None
+
+    video_frame = <MediaVideoYUV *> PyCapsule_GetPointer(frame, b"renpy.videoyuv")
+    if video_frame == NULL:
+        return None
+
+    width = video_frame.width
+    height = video_frame.height
+    chroma_width = (width + 1) // 2
+    chroma_height = (height + 1) // 2
+
+    loader = renpy.display.draw.texture_loader
+    y_texture = Texture((width, height), loader)
+    uv_texture = Texture((chroma_width, chroma_height), loader)
+
+    if not y_texture.from_yuv_plane_pointer(video_frame.y, width, height, GL_LUMINANCE, mipmap):
+        return None
+
+    if not uv_texture.from_yuv_plane_pointer(video_frame.uv, chroma_width, chroma_height, GL_LUMINANCE_ALPHA, mipmap):
+        return None
+
+    matrix, offset = yuv_rgb_uniforms(video_frame.full_range, video_frame.bt709)
+
+    mesh = Mesh2.texture_rectangle(0.0, 0.0, width, height, 0.0, 0.0, 1.0, 1.0)
+    model = GL2Model(
+        (width, height),
+        mesh,
+        ("renpy.movie_yuv",),
+        {
+            "u_movie_yuv_matrix": matrix,
+            "u_movie_yuv_offset": offset,
+        },
+    )
+    model.set_texture(0, y_texture)
+    model.set_texture(1, uv_texture)
+    return model

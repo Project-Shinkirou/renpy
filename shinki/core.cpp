@@ -14,7 +14,7 @@
 #endif
 #include "vendor/shinki-emu-abi/include/shinki_emu.h"
 #include <Python.h>
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
@@ -37,6 +37,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <deque>
 
 extern "C" void init_librenpy(void);
 #ifdef RENPY_BUILTIN_RUNTIME
@@ -295,6 +296,9 @@ struct Session {
   std::vector<QueuedInput> inputs, pumping;
   bool sent_focus = false, last_focus = false;
   SDL_Window *input_window = nullptr;
+  // SDL3 queues text pointers. Keep UTF-8 storage stable until the owner
+  // thread drains pending text events, even across multiple input batches.
+  std::deque<std::string> pending_text;
   Session() {
     try {
       for (auto &slot : slots)
@@ -600,7 +604,7 @@ SDL_Scancode scancode(const std::string &key) noexcept {
                                  {"Lang3", SDL_SCANCODE_LANG3},
                                  {"Lang4", SDL_SCANCODE_LANG4},
                                  {"Lang5", SDL_SCANCODE_LANG5},
-                                 {"AudioVolumeMute", SDL_SCANCODE_AUDIOMUTE},
+                                 {"AudioVolumeMute", SDL_SCANCODE_MUTE},
                                  {"AudioVolumeDown", SDL_SCANCODE_VOLUMEDOWN},
                                  {"AudioVolumeUp", SDL_SCANCODE_VOLUMEUP}};
   if (key.size() == 7 && key.compare(0, 6, "Numpad") == 0 && key[6] >= '0' &&
@@ -621,17 +625,14 @@ bool logical_text(const std::string &value) noexcept {
   if (value.size() >= 2 && value.size() <= 3 && value[0] == 'F' && value[1] >= '0' && value[1] <= '9') return false;
   return true;
 }
-void send_text(const std::string &value) {
-  size_t offset = 0;
-  while (offset < value.size()) {
-    size_t count = (std::min)(value.size() - offset, static_cast<size_t>(SDL_TEXTINPUTEVENT_TEXT_SIZE - 1));
-    if (offset + count < value.size()) while (count && (static_cast<unsigned char>(value[offset + count]) & 0xc0) == 0x80) --count;
-    SDL_Event injected{};
-    injected.type = SDL_TEXTINPUT;
-    std::memcpy(injected.text.text, value.data() + offset, count);
-    if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected text");
-    offset += count;
-  }
+void send_text(Session &s, const std::string &value) {
+  if (value.empty()) return;
+  SDL_Event injected{};
+  injected.type = SDL_EVENT_TEXT_INPUT;
+  injected.text.windowID = SDL_GetWindowID(SDL_GL_GetCurrentWindow());
+  s.pending_text.emplace_back(value);
+  injected.text.text = s.pending_text.back().c_str();
+  if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected text");
 }
 PyObject *py_pump_events(PyObject *, PyObject *args) {
   return python_boundary([&]() -> PyObject * {
@@ -641,11 +642,12 @@ PyObject *py_pump_events(PyObject *, PyObject *args) {
     auto &s = python_session();
     auto *window = SDL_GL_GetCurrentWindow();
     if (!window) Py_RETURN_NONE;
+    if (!SDL_HasEvent(SDL_EVENT_TEXT_INPUT)) s.pending_text.clear();
     bool focused; uint64_t output_epoch;
     { std::lock_guard<std::mutex> lock(s.mutex); s.pumping.clear(); s.pumping.swap(s.inputs); focused = s.window.focused != 0; output_epoch = s.output; }
     const Uint32 window_id = SDL_GetWindowID(window);
     if (!s.sent_focus || s.last_focus != focused || s.input_window != window) {
-      SDL_Event focus{}; focus.type = SDL_WINDOWEVENT; focus.window.windowID = window_id; focus.window.event = focused ? SDL_WINDOWEVENT_FOCUS_GAINED : SDL_WINDOWEVENT_FOCUS_LOST;
+      SDL_Event focus{}; focus.window.windowID = window_id; focus.type = focused ? SDL_EVENT_WINDOW_FOCUS_GAINED : SDL_EVENT_WINDOW_FOCUS_LOST;
       if (!push_event(focus)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected focus");
       s.last_focus = focused; s.sent_focus = true; s.input_window = window;
     }
@@ -656,14 +658,14 @@ PyObject *py_pump_events(PyObject *, PyObject *args) {
       SDL_Event injected{};
       if (event.kind == ShinkiEmuINPUT_KEY) {
         const auto code = scancode(item.physical.empty() ? item.logical : item.physical);
-        if (code != SDL_SCANCODE_UNKNOWN) { injected.type = event.pressed ? SDL_KEYDOWN : SDL_KEYUP; injected.key.windowID = window_id; injected.key.state = event.pressed ? SDL_PRESSED : SDL_RELEASED; injected.key.repeat = event.repeat; injected.key.keysym.scancode = code; injected.key.keysym.sym = SDL_GetKeyFromScancode(code); if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected key"); }
-        if (event.pressed && logical_text(item.logical)) send_text(item.logical);
+        if (code != SDL_SCANCODE_UNKNOWN) { injected.type = event.pressed ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP; injected.key.windowID = window_id; injected.key.down = event.pressed; injected.key.repeat = event.repeat; injected.key.scancode = code; injected.key.key = SDL_GetKeyFromScancode(code, SDL_KMOD_NONE, true); if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected key"); }
+        if (event.pressed && logical_text(item.logical)) send_text(s, item.logical);
       } else if (event.kind == ShinkiEmuINPUT_POINTER_MOVE || event.kind == ShinkiEmuINPUT_POINTER_BUTTON) {
         const double px = event.x / scale_x, py = event.y / scale_y;
         if (px < std::numeric_limits<int>::min() || px > std::numeric_limits<int>::max() || py < std::numeric_limits<int>::min() || py > std::numeric_limits<int>::max()) invalid("Pointer coordinate exceeds SDL range");
-        injected.type = SDL_MOUSEMOTION; injected.motion.windowID = window_id; injected.motion.x = static_cast<int>(px); injected.motion.y = static_cast<int>(py); if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected pointer");
-        if (event.kind == ShinkiEmuINPUT_POINTER_BUTTON) { injected = {}; injected.type = event.pressed ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP; injected.button.windowID = window_id; injected.button.state = event.pressed ? SDL_PRESSED : SDL_RELEASED; injected.button.button = event.button == ShinkiEmuBUTTON_PRIMARY ? SDL_BUTTON_LEFT : event.button == ShinkiEmuBUTTON_SECONDARY ? SDL_BUTTON_RIGHT : SDL_BUTTON_MIDDLE; injected.button.x = static_cast<int>(px); injected.button.y = static_cast<int>(py); if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected button"); }
-      } else if (event.kind == ShinkiEmuINPUT_WHEEL) { injected.type = SDL_MOUSEWHEEL; injected.wheel.windowID = window_id; injected.wheel.x = static_cast<int>(event.x); injected.wheel.y = static_cast<int>(event.y); if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected wheel"); }
+        injected.type = SDL_EVENT_MOUSE_MOTION; injected.motion.windowID = window_id; injected.motion.x = static_cast<int>(px); injected.motion.y = static_cast<int>(py); if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected pointer");
+        if (event.kind == ShinkiEmuINPUT_POINTER_BUTTON) { injected = {}; injected.type = event.pressed ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP; injected.button.windowID = window_id; injected.button.down = event.pressed; injected.button.button = event.button == ShinkiEmuBUTTON_PRIMARY ? SDL_BUTTON_LEFT : event.button == ShinkiEmuBUTTON_SECONDARY ? SDL_BUTTON_RIGHT : SDL_BUTTON_MIDDLE; injected.button.x = static_cast<int>(px); injected.button.y = static_cast<int>(py); if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected button"); }
+      } else if (event.kind == ShinkiEmuINPUT_WHEEL) { injected.type = SDL_EVENT_MOUSE_WHEEL; injected.wheel.windowID = window_id; injected.wheel.x = static_cast<int>(event.x); injected.wheel.y = static_cast<int>(event.y); if (!push_event(injected)) throw Failure(ShinkiEmuCORE_ERROR, "RENPY_INPUT_QUEUE", "SDL input queue rejected wheel"); }
     }
     s.pumping.clear(); Py_RETURN_NONE;
   });

@@ -161,6 +161,26 @@ init python in distribute:
             self.tarfile.close()
 
 
+    def zsync_path(command):
+        """
+        Returns the full platform-specific path to command, which is one
+        of zsync or zsyncmake. If the file doesn't exists, returns the
+        command so the system-wide copy is used.
+        """
+
+        if renpy.windows:
+            suffix = ".exe"
+        else:
+            suffix = ""
+
+        rv = os.path.join(os.path.dirname(sys.executable), command + suffix)
+
+        if os.path.exists(rv):
+            return rv
+
+        return command + suffix
+
+
     class UpdatePackage(TarPackage):
 
         def __init__(self, filename, basename, destination):
@@ -174,7 +194,7 @@ init python in distribute:
             TarPackage.close(self)
 
             cmd = [
-                updater.zsync_path("zsyncmake"),
+                zsync_path("zsyncmake"),
                 "-z",
                 # -u url to gzipped data - not a local filename!
                 "-u", self.basename + ".update.gz",
@@ -182,13 +202,13 @@ init python in distribute:
                 os.path.abspath(self.path),
                 ]
 
-            subprocess.check_call([ renpy.fsencode(i) for i in cmd ])
+            subprocess.check_call(cmd)
 
             # Build the sums file. This is a file with an adler32 hash of each 64k block
             # of the zsync file. It's used to help us determine how much of the file is
             # downloaded.
             with open(self.path, "rb") as src:
-                with open(renpy.fsencode(os.path.join(self.destination, self.basename + ".sums")), "wb") as sums:
+                with open(os.path.join(self.destination, self.basename + ".sums"), "wb") as sums:
                     while True:
                         data = src.read(65536)
 
@@ -260,7 +280,9 @@ init python in distribute:
             cwd=os.path.abspath(self.directory)
             )
 
-            p.wait()
+            # The directory is kept on failure, to help diagnose the problem.
+            if p.wait():
+                raise Exception("Could not create " + self.path + ".")
 
             shutil.rmtree(self.directory)
 
@@ -289,6 +311,13 @@ init python in distribute:
             if not os.path.exists(self.directory):
                 os.mkdir(self.directory)
 
+            # This is created here, rather than when the package is closed, as creating
+            # it empties the directory and closing can happen in a background thread.
+            if RPUPackage.generator is None:
+                import renpy.update.generate
+
+                RPUPackage.generator = renpy.update.generate.BlockGenerator(self.directory)
+
         def add_file(self, name, path, xbit):
             self.file_list.add_file(name, path, xbit)
 
@@ -296,11 +325,6 @@ init python in distribute:
             self.file_list.add_directory(name)
 
         def close(self, progress=None):
-            import renpy.update.generate
-
-            if RPUPackage.generator is None:
-                RPUPackage.generator = renpy.update.generate.BlockGenerator(self.directory)
-
             RPUPackage.generator.generate(self.variant, self.file_list, progress)
 
         @staticmethod
@@ -335,6 +359,9 @@ init python in distribute:
 
             self.worklist = [ ]
 
+            # The exception that stopped the thread, if any.
+            self.exception = None
+
         def add_file(self, name, path, xbit):
             self.worklist.append((False, name, path, xbit))
 
@@ -350,17 +377,28 @@ init python in distribute:
 
         def run(self):
 
-            for i in self.worklist:
-                directory, name, path, xbit = i
-                if directory:
-                    self.package.add_directory(name, path)
-                else:
-                    self.package.add_file(name, path, xbit)
+            try:
+                for i in self.worklist:
+                    directory, name, path, xbit = i
+                    if directory:
+                        self.package.add_directory(name, path)
+                    else:
+                        self.package.add_file(name, path, xbit)
 
-            self.package.close()
+                self.package.close()
+
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+
+                self.exception = e
 
 
     def wait_parallel_threads():
+        """
+        Waits for the packages being built in parallel to finish. Raises an exception
+        if any of them failed.
+        """
 
         t = 0
 
@@ -380,6 +418,12 @@ init python in distribute:
             print("\r " + str(t) + " " + " ".join(sorted([ i.what for i in alive ])))
 
             time.sleep(1)
+
+        failed = [ i for i in parallel_threads if i.exception is not None ]
+
+        if failed:
+            parallel_threads.clear()
+            raise Exception("Could not build: " + ", ".join(sorted(i.what for i in failed))) from failed[0].exception
 
         for i in parallel_threads:
             if i.done:

@@ -629,10 +629,13 @@ Text Style Properties
         between adjacent Korean characters.
 
     ``"thaic90"``
-        Used for Thai text displayed in fonts that support the
-        `C90 encoding for Thai <http://www.bakoma-tex.com/doc/fonts/enc/c90/c90.pdf>`_.
-        This combines groups of characters into single glyphs, allowing for better
-        display of vowel and tone marks. Line breaking uses the unicode algorithm.
+        Used for Thai text displayed in fonts that support the C90 encoding.
+        It maps character sequences to PUA glyph code points to achieve
+        correct glyph positioning. Line breaking uses the Unicode algorithm.
+
+        In most cases, Thai text should use ``"unicode"`` (the default).
+        This is only necessary when using Ren'Py versions earlier than 8.4,
+        or when using ``"freetype"`` as the shaper.
 
     ``"western"``
         Allows breaking only at whitespace. Suitable for most
@@ -968,6 +971,11 @@ Button Style Properties
     Displayable
         The areas of the displayable that are not transparent cause the button
         to be focused.
+
+        If the displayable fails to render (for example, because an image
+        file is missing), the error is raised if
+        :var:`config.raise_image_load_exceptions` is true. Otherwise, the
+        error is logged and the focus mask is ignored.
     True
         The button itself is used as the displayable (so
         non-transparent areas of the button cause the button to be
@@ -1001,7 +1009,7 @@ Button Style Properties
     focus.
 
     This can be useful when buttons overlap. The keyboard focus algorithm
-    doesn't work with overlapping buttons, and so this can be used to to
+    doesn't work with overlapping buttons, and so this can be used to
     shrink the size of the buttons internally, allowing focus to work.
 
 .. style-property:: key_events boolean

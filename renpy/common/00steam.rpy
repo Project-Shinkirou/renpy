@@ -527,7 +527,7 @@ init -1499 python in _renpysteam:
         if not steamapi.SteamUGC().GetItemInstallInfo(item_id, byref(size), byref(path), 4096, byref(timestamp)):
             return None
 
-        return renpy.exports.fsdecode(path.value)
+        return path.value.decode("utf-8", "surrogateescape")
 
     ################################################################### Timeline.
 
@@ -588,7 +588,7 @@ init -1499 python in _renpysteam:
         if possible_clip is None:
             possible_clip = CLIP_PRIORITY_STANDARD
 
-        if duration:
+        if not duration:
 
             steamapi.SteamTimeline().AddInstantaneousTimelineEvent(
                 title.encode("utf-8"),

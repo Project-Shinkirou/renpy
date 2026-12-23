@@ -30,16 +30,15 @@ from renpy.display.render cimport Render, Matrix2D, render, MATRIX_VIEW, MATRIX_
 from renpy.display.displayable import Displayable
 from renpy.display.core import absolute
 
-from sdl2 cimport *
-
-from renpy.pygame.surface cimport PySurface_AsSurface
+from renpy.pygame.sdl cimport *
+from renpy.pygame.surface cimport Surface
 
 ################################################################################
 # Surface copying
 ################################################################################
 
 
-def nogil_copy(src, dest):
+def nogil_copy(Surface src, Surface dest):
     """
     Does a gil-less blit of src to dest, with minimal locking.
     """
@@ -47,13 +46,12 @@ def nogil_copy(src, dest):
     cdef SDL_Surface *src_surf
     cdef SDL_Surface *dst_surf
 
-    src_surf = PySurface_AsSurface(src)
-    dest_surf = PySurface_AsSurface(dest)
+    src_surf = src.sdl_surface
+    dst_surf = dest.sdl_surface
 
     with nogil:
         SDL_SetSurfaceBlendMode(src_surf, SDL_BLENDMODE_NONE)
-        SDL_UpperBlit(src_surf, NULL, dest_surf, NULL)
-
+        SDL_BlitSurface(src_surf, NULL, dst_surf, NULL)
 
 
 def get_poi(state):
@@ -244,6 +242,10 @@ cdef class RenderTransform:
         if (blur is not None) and (blur > 0):
             mr.add_shader("renpy.blur")
             mr.add_uniform("u_renpy_blur_log2", math.log(blur, 2))
+
+            # The blur shader measures the blur in pixels on screen, but samples mipmaps whose sizes
+            # depend on the texture size, so the texture must not change size as the mesh is scaled.
+            mr.add_property("mesh_oversample", False)
         else:
             mr.add_shader("renpy.texture")
 
@@ -967,8 +969,10 @@ cdef class RenderTransform:
                 for name in state.shader:
                     rv.add_shader(name)
 
-        for name in renpy.display.transform.uniforms:
-            value = getattr(state, name, None)
+        state_dict = state.__dict__
+
+        for name in state_dict.keys() & renpy.display.transform.uniforms:
+            value = state_dict[name]
 
             if isinstance(value, Displayable):
                 value = value.render(rv.width, rv.height, st, at)

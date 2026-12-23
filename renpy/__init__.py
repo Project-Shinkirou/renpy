@@ -22,25 +22,50 @@
 # This file ensures that renpy packages will be imported in the right
 # order.
 
-from __future__ import annotations
-
-from typing import Any, NamedTuple
-import sys
 import os
+import platform
+import sys
 import types
-import site
+from typing import Any, NamedTuple
 
-# Set up the hook for any renpy __init__ modules to import binary modules from
-# a libexec directory if it available.
-# This is relevant only for development RenPy itself, when compiled binaries
-# are stored in the libexec directory.
-try:
-    import _renpy  # type: ignore
 
-    if getattr(_renpy, "__file__", "built-in") != "built-in":
+def _install_system_python_hook():
+    from pathlib import Path
+
+    if sys.platform == "win32":
+        # On Windows, we expect _renpy to be compiled as a .pyd file at the
+        # root of the source tree.
+        import ctypes
+        import sysconfig
+
+        root = Path(__file__).parents[1]
+        if not (root / f"_renpy{sysconfig.get_config_var('EXT_SUFFIX')}").exists():
+            sys.exit("Ren'Py extension modules are not compiled. Run setup.py build first.")
+
+        dll_dir = str(root / "lib" / "py3-windows-x86_64")
+        if dll_dir not in sys.path:
+            sys.path.insert(0, dll_dir)
+
+        # Set the default DLL search directories to include the application
+        # directory containing the Ren'Py DLLs.
+        # 0x1000 = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        ctypes.windll.kernel32.SetDefaultDllDirectories(0x1000)
+        os.add_dll_directory(dll_dir)
+        os.add_dll_directory(os.path.join(dll_dir, "dev"))
+
+    else:
+        # Set up the hook for any renpy __init__ modules to import binary modules from
+        # a libexec directory if it available.
+        # This is relevant only for development Ren'Py itself, when compiled binaries
+        # are stored in the libexec directory.
+        try:
+            import _renpy
+        except ImportError:
+            sys.exit("Ren'Py extension modules are not compiled. Run setup.py build first.")
+
         import importlib.util
 
-        libexec: str = os.path.dirname(_renpy.__file__)
+        libexec = Path(_renpy.__file__).parent
 
         class _LibExecFinder:
             def __init__(self):
@@ -66,7 +91,8 @@ try:
                 # Is a package.
                 if spec.submodule_search_locations is not None:
                     name = fullname.split(".")
-                    spec.submodule_search_locations.append(os.path.join(libexec, *name))
+                    target = libexec.joinpath(*name)
+                    spec.submodule_search_locations.append(str(target))
 
                 return spec
 
@@ -74,49 +100,40 @@ try:
 
         # Add the libexec directory to this module.
         try:
-            __spec__.submodule_search_locations.append(os.path.join(libexec, "renpy"))
-            __path__ = list(__spec__.submodule_search_locations)
+            __spec__.submodule_search_locations.append(str(libexec / "renpy"))
+            __path__[:] = list(__spec__.submodule_search_locations)
         except Exception:
             pass
 
-except ImportError:
-    pass
+
+if "_renpy" not in sys.builtin_module_names:
+    # This is invocation of Ren'Py with a uv or system interpreter.
+    _install_system_python_hook()
 
 # All imports should go below renpy.compat.
 import renpy.compat.pickle as pickle
 
 # Initial import of the __main__ module. This gets replaced in renpy.py
 # whatever that module has been imported as.
-import __main__
+import __main__ as __main__
 
 ################################################################################
 # Version information
 ################################################################################
+import renpy.versions
+
+version_dict = renpy.versions.get_version()
 
 # Version numbers.
-official: bool
-nightly: bool
-version_name: str
-version: str
-try:
-    from renpy.vc_version import (  # type: ignore
-        official,
-        nightly,
-        version_name,
-        version,
-    )
+official: bool = version_dict["official"]
+"True if this is an official release."
+nightly: bool = version_dict["nightly"]
+"True if this is a nightly build."
+version_name: str = version_dict["name"]
+"The name of the version."
 
-except ImportError:
-    import renpy.versions
-
-    version_dict = renpy.versions.get_version()
-
-    official = version_dict["official"]
-    nightly = version_dict["nightly"]
-    version_name = version_dict["version_name"]
-    version = version_dict["version"]
-
-official = official and getattr(site, "renpy_build_official", False)
+version_only: str = version_dict["version"]
+"A string giving the version number and optional suffixes."
 
 
 class VersionTuple(NamedTuple):
@@ -126,18 +143,11 @@ class VersionTuple(NamedTuple):
     commit: int
 
 
-version_tuple = VersionTuple(*(int(i) for i in version.split(".")))
+version_tuple = VersionTuple(*version_dict["semver"])
+"A NamedTuple giving the version numbers as (major, minor, patch, commit)."
 
-# A string giving the version number only (8.0.1.123), with a suffix if needed.
-version_only = ".".join(str(i) for i in version_tuple)
-
-if not official:
-    version_only += "+unofficial"
-elif nightly:
-    version_only += "+nightly"
-
-# A verbose string giving the version.
-version = "Ren'Py " + version_only
+version: str = f"Ren'Py {version_only}"
+"A verbose string giving the whole version."
 
 # Other versions.
 script_version: int = 5003000
@@ -160,8 +170,6 @@ emscripten: bool = False
 
 # Should we enable experimental features and debugging?
 experimental = "RENPY_EXPERIMENTAL" in os.environ
-
-import platform
 
 if platform.win32_ver()[0]:
     windows = True
@@ -236,16 +244,17 @@ type_blacklist = (types.ModuleType,)
 
 name_blacklist = {
     "renpy.loadsave.autosave_not_running",
-    "renpy.python.unicode_re",
-    "renpy.python.string_re",
     "renpy.python.store_dicts",
     "renpy.python.store_modules",
+    "renpy.python.compile_cache",
     "renpy.text.text.VERT_FORWARD",
     "renpy.text.text.VERT_REVERSE",
     "renpy.savelocation.scan_thread_condition",
     "renpy.savelocation.disk_lock",
+    "renpy.savelocation.persistent_writes",
     "renpy.character.TAG_RE",
     "renpy.display.im.cache",
+    "renpy.display.im.thread_local",
     "renpy.display.render.main_thread",
     "renpy.display.render.blit_lock",
     "renpy.display.render.IDENTITY",
@@ -260,6 +269,8 @@ name_blacklist = {
     "renpy.gl2.assimp.loader",
     "renpy.gl2.assimp.loader_lock",
     "renpy.gl2.gl2draw.default_position",
+    "renpy.asynctask.default_runner",
+    "renpy.asynctask._sync_state",
 }
 
 
@@ -402,6 +413,7 @@ def import_all():
     import renpy.arguments
 
     import renpy.compat.fixes
+    import renpy.compat.ca
 
     import renpy.display
 
@@ -422,6 +434,7 @@ def import_all():
     sys.modules["renpy.py3analysis"] = renpy.pyanalysis
 
     import renpy.astsupport
+    import renpy.asynctask
 
     import renpy.parameter
     import renpy.ast
@@ -429,6 +442,7 @@ def import_all():
     import renpy.curry
     import renpy.color
     import renpy.easy
+    import renpy.ecsign
     import renpy.encryption
     import renpy.execution
     import renpy.lexer
@@ -499,6 +513,7 @@ def import_all():
     import renpy.display.transform
     import renpy.display.motion
     import renpy.display.behavior
+    import renpy.display.ime
     import renpy.display.transition
     import renpy.display.movetransition
     import renpy.display.im
@@ -576,15 +591,17 @@ def import_all():
     import renpy.test.testkey
     import renpy.test.testast
     import renpy.test.testparser
+    import renpy.test.testfilter
     import renpy.test.testreporter
     import renpy.test.testexecution
+    import renpy.test.testcli
 
     import renpy.update
     import renpy.update.deferred
 
-
     try:
         import renpy.tfd
+
         sys.modules["_renpytfd"] = renpy.tfd
     except ImportError:
         pass
@@ -665,6 +682,12 @@ def reload_all():
     if renpy.display.interface is not None:
         renpy.exports.free_memory()
 
+    # Reset cooperative tasks.
+    renpy.asynctask.reset()
+
+    # Complete queued persistent writes before restoring module state.
+    renpy.savelocation.quit()
+
     # GC renders.
     renpy.display.render.screen_render = None
     renpy.display.render.mark_sweep()
@@ -677,7 +700,8 @@ def reload_all():
             renpy.display.draw.quit()
         renpy.display.draw = None
 
-    py_compile_cache = renpy.python.py_compile_cache
+    renpy.python.compile_cache.reload()
+
     reload_modules = renpy.config.reload_modules
 
     # Delete the store modules.
@@ -701,8 +725,6 @@ def reload_all():
 
     # Restore the state of all modules from backup.
     backup.restore()
-
-    renpy.python.old_py_compile_cache = py_compile_cache
 
     renpy.display.im.reset_module()
 
@@ -734,6 +756,7 @@ if typing.TYPE_CHECKING:
     from . import arguments as arguments
     from . import ast as ast
     from . import astsupport as astsupport
+    from . import asynctask as asynctask
     from . import atl as atl
     from . import audio as audio
     from . import bootstrap as bootstrap
@@ -748,6 +771,7 @@ if typing.TYPE_CHECKING:
     from . import display as display
     from . import dump as dump
     from . import easy as easy
+    from . import ecsign as ecsign
     from . import editor as editor
     from . import encryption as encryption
     from . import error as error

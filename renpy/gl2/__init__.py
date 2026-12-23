@@ -15,9 +15,11 @@ if typing.TYPE_CHECKING:
     from . import gl2mesh2 as gl2mesh2
     from . import gl2mesh3 as gl2mesh3
     from . import gl2model as gl2model
+    from . import gl2physics as gl2physics
     from . import gl2polygon as gl2polygon
     from . import gl2shader as gl2shader
     from . import gl2shadercache as gl2shadercache
+    from . import gl2statecache as gl2statecache
     from . import gl2texture as gl2texture
     from . import gl2uniform as gl2uniform
     from . import live2d as live2d

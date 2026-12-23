@@ -143,4 +143,3 @@ translate italian simple_displayables_de555a92:
 
     # e "You can even write custom displayables for minigames, if you're proficient at Python. But for many visual novels, these will be all you'll need."
     e ""
-

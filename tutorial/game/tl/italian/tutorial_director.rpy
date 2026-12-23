@@ -124,4 +124,3 @@ translate italian director_dbfa07b2:
 
     # e "I hope these tools make developing your visual novel that much easier."
     e ""
-

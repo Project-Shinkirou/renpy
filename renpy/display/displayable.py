@@ -27,6 +27,7 @@ import renpy
 
 type Placement = tuple[float | None, float | None, float | None, float | None, float | None, float | None, bool]
 
+
 def place(width: float, height: float, sw: float, sh: float, placement: Placement) -> tuple[float, float]:
     """
     Performs the Ren'Py placement algorithm.
@@ -286,6 +287,13 @@ class Displayable(renpy.object.Object):
 
         return self._tooltip
 
+    def _get_mouse(self) -> str | None:
+        """
+        Returns the mouse cursor of this displayable.
+        """
+
+        return self.style.mouse
+
     def _in_current_store(self) -> Self:
         """
         Returns a version of this displayable that will not change as it is
@@ -484,6 +492,20 @@ class Displayable(renpy.object.Object):
         """
 
         return
+
+    def predict_shaders(self, shaders: tuple) -> tuple:
+        """
+        Called to predict shader combinations used by this displayable.
+        Takes the tuple of shaders applied to this displayable, and returns
+        the tuple of shaders to be passed to its children.
+        """
+
+        children = [d for d in self.visit() if d is not None]
+
+        if not children:
+            renpy.gl2.gl2shadercache.predict_shader(shaders + ("renpy.texture",))
+
+        return shaders
 
     def predict_one_action(self):
         """

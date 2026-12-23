@@ -25,6 +25,6 @@ shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreK
 
 [package.metadata.shinki]
 upstream = "https://github.com/renpy/renpy"
-upstream_revision = "39895c1e017f0b36ffea2447d97eccd69d76ee1c"
+upstream_revision = "b31387f3cdc2f642d65e4ecedbea2f47587d90cc"
 hosted_fork = "https://github.com/Project-Shinkirou/renpy"
 hosted_fork_branch = "shinki"

@@ -72,6 +72,12 @@ def null_render(d, width, height, st, at):
     return rv
 
 
+def _predict_mesh_shaders(displayable, shaders, shader):
+    renpy.gl2.gl2shadercache.predict_shader(shaders + (shader,))
+
+    return ()
+
+
 class NoTransition(Transition):
     """
     :doc: transition function
@@ -135,7 +141,17 @@ class MultipleTransition(Transition):
         self.transitions = []
 
         # The screens that we use for the transition.
-        self.screens = [renpy.easy.displayable(i) for i in args[0::2]]
+        self.screens = []
+
+        for i in args[0::2]:
+            i = renpy.easy.displayable(i)
+
+            # True and False stand for the new and old widgets, and aren't displayables.
+            if isinstance(i, renpy.display.displayable.Displayable) and i._duplicatable:
+                i = i._duplicate(None)
+                i._unique()
+
+            self.screens.append(i)
 
         def oldnew(w):
             if w is False:
@@ -281,6 +297,9 @@ class Pixellate(Transition):
 
         self.quantum = time / (2 * steps)
 
+    def predict_shaders(self, shaders):
+        return _predict_mesh_shaders(self, shaders, "renpy.texture")
+
     def render(self, width, height, st, at):
         if renpy.game.less_updates:
             return null_render(self, width, height, st, at)
@@ -357,6 +376,9 @@ class Dissolve(Transition):
         self.events = False
         self.alpha = alpha
         self.time_warp = time_warp
+
+    def predict_shaders(self, shaders):
+        return _predict_mesh_shaders(self, shaders, "renpy.dissolve")
 
     def render(self, width, height, st, at):
         if renpy.game.less_updates:
@@ -551,6 +573,9 @@ class ImageDissolve(Transition):
     def visit(self):
         return super(ImageDissolve, self).visit() + [self.image]
 
+    def predict_shaders(self, shaders):
+        return _predict_mesh_shaders(self, shaders, "renpy.imagedissolve")
+
     def render(self, width, height, st, at):
         if renpy.game.less_updates or renpy.display.less_imagedissolve:
             return null_render(self, width, height, st, at)
@@ -661,6 +686,7 @@ class AlphaDissolve(Transition):
         control = renpy.easy.displayable(control)
         if control._duplicatable:
             control = control._duplicate(self._args)
+            control._unique()
 
         self.control.add(control)
 
@@ -673,6 +699,9 @@ class AlphaDissolve(Transition):
 
     def visit(self):
         return super(AlphaDissolve, self).visit() + [self.control]
+
+    def predict_shaders(self, shaders):
+        return _predict_mesh_shaders(self, shaders, "renpy.imagedissolve")
 
     def render(self, width, height, st, at):
         if renpy.game.less_updates or renpy.display.less_imagedissolve:

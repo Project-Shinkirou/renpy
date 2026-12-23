@@ -128,8 +128,12 @@ To find out more about Ren'Py, please visit the Ren'Py home page:
    model
    other
    ren_py
+   pygame
+   pygame_events
    fetch
    screenshot
+   clipboard
+   age
 
 
 .. toctree::

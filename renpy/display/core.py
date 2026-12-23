@@ -19,7 +19,7 @@
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-from typing import NotRequired, TypedDict, Any
+from typing import TYPE_CHECKING, NotRequired, TypedDict, Any
 
 import sys
 import os
@@ -38,7 +38,11 @@ from renpy.display.position import absolute as absolute, position as position
 from renpy.display.displayable import Displayable, DisplayableArguments as DisplayableArguments, place as place
 from renpy.display.scenelists import SceneListEntry as SceneListEntry, SceneLists as SceneLists
 
+if TYPE_CHECKING:
+    from renpy.display.ime import IMECandidates
+
 import_time = time.time()
+import_perf_time = time.perf_counter()
 
 try:
     import android
@@ -59,22 +63,48 @@ EVENTNAME = pygame.event.register("EVENTNAME")
 
 # All events except for TIMEEVENT and REDRAW
 ALL_EVENTS: set[int] = set(pygame.event.get_standard_events())
+ALL_EVENTS.discard(pygame.MOUSEMOTION)
 ALL_EVENTS.add(PERIODIC)
 ALL_EVENTS.add(EVENTNAME)
 
+# sphinx/source/pygame_events.rst lists which events are enabled by default; update it when changing this set.
 enabled_events: set[int] = {
     pygame.QUIT,
-    pygame.APP_TERMINATING,
-    pygame.APP_LOWMEMORY,
-    pygame.APP_WILLENTERBACKGROUND,
-    pygame.APP_DIDENTERBACKGROUND,
-    pygame.APP_WILLENTERFOREGROUND,
-    pygame.APP_DIDENTERFOREGROUND,
-    pygame.WINDOWEVENT,
-    pygame.SYSWMEVENT,
+    pygame.TERMINATING,
+    pygame.LOWMEMORY,
+    pygame.WILLENTERBACKGROUND,
+    pygame.DIDENTERBACKGROUND,
+    pygame.WILLENTERFOREGROUND,
+    pygame.DIDENTERFOREGROUND,
+    pygame.WINDOWSHOWN,
+    pygame.WINDOWHIDDEN,
+    pygame.WINDOWEXPOSED,
+    pygame.WINDOWMOVED,
+    pygame.WINDOWRESIZED,
+    pygame.WINDOWPIXELSIZECHANGED,
+    pygame.WINDOWMETALVIEWRESIZED,
+    pygame.WINDOWMINIMIZED,
+    pygame.WINDOWMAXIMIZED,
+    pygame.WINDOWRESTORED,
+    pygame.WINDOWMOUSEENTER,
+    pygame.WINDOWMOUSELEAVE,
+    pygame.WINDOWFOCUSGAINED,
+    pygame.WINDOWFOCUSLOST,
+    pygame.WINDOWCLOSEREQUESTED,
+    pygame.WINDOWHITTEST,
+    pygame.WINDOWICCPROFCHANGED,
+    pygame.WINDOWDISPLAYCHANGED,
+    pygame.WINDOWDISPLAYSCALECHANGED,
+    pygame.WINDOWSAFEAREACHANGED,
+    pygame.WINDOWOCCLUDED,
+    pygame.WINDOWENTERFULLSCREEN,
+    pygame.WINDOWLEAVEFULLSCREEN,
+    pygame.WINDOWDESTROYED,
+    pygame.WINDOWHDRSTATECHANGED,
     pygame.KEYDOWN,
     pygame.KEYUP,
     pygame.TEXTEDITING,
+    pygame.TEXTEDITINGCANDIDATES,
     pygame.TEXTINPUT,
     pygame.KEYMAPCHANGED,
     pygame.MOUSEMOTION,
@@ -93,7 +123,8 @@ enabled_events: set[int] = {
     pygame.CONTROLLERBUTTONUP,
     pygame.CONTROLLERDEVICEADDED,
     pygame.CONTROLLERDEVICEREMOVED,
-    pygame.RENDER_TARGETS_RESET,
+    pygame.RENDERTARGETSRESET,
+    pygame.RENDERDEVICERESET,
     TIMEEVENT,
     PERIODIC,
     REDRAW,
@@ -104,6 +135,7 @@ input_events: set[int] = {
     pygame.KEYDOWN,
     pygame.KEYUP,
     pygame.TEXTEDITING,
+    pygame.TEXTEDITINGCANDIDATES,
     pygame.TEXTINPUT,
     pygame.MOUSEMOTION,
     pygame.MOUSEBUTTONDOWN,
@@ -123,10 +155,17 @@ input_events: set[int] = {
 # The number of msec between periodic events.
 PERIODIC_INTERVAL = 50
 
+# After a mobile app returns to the foreground, the reload save is kept until at least this many frames have been
+# drawn with the restored display, and at least MOBILE_UNLINK_DELAY seconds have passed, so a failure or a kill while
+# the display is being restored still leaves the save for the next start.
+MOBILE_UNLINK_FRAMES = 10
+MOBILE_UNLINK_DELAY = 0.5
+
 null: "renpy.display.layout.Null | None" = None
 
 # Time management.
-time_base = 0.0
+time_base = import_time
+perf_base = import_perf_time
 time_mult = 1.0
 
 # Mouse management.
@@ -138,15 +177,16 @@ def init_time():
     warp = os.environ.get("RENPY_TIMEWARP", "1.0")
 
     global time_base
+    global perf_base
     global time_mult
 
     time_base = time.time()
+    perf_base = time.perf_counter()
     time_mult = float(warp)
 
 
 def get_time() -> float:
-    t = time.time()
-    return time_base + (t - time_base) * time_mult
+    return time_base + (time.perf_counter() - perf_base) * time_mult
 
 
 def get_size() -> tuple[int, int]:
@@ -164,6 +204,63 @@ def get_size() -> tuple[int, int]:
         return size
 
     return (max(size[0], 256), max(size[1], 256))
+
+
+WINDOW_GEOMETRY_STABLE_TIME: float = 2.0
+"""
+The number of seconds the window's size and position must stay the same before they are saved in the
+preferences. This keeps the intermediate geometry of window animations, like the asynchronous fullscreen
+transition on macOS, from being saved as the windowed size.
+"""
+
+
+class WindowGeometryDebouncer:
+    """
+    Tracks the window's geometry, and reports it once it has been unchanged for
+    `WINDOW_GEOMETRY_STABLE_TIME` seconds. The renderer uses this to decide when to save the window
+    size and position in the preferences.
+    """
+
+    pending: object | None
+    "The geometry most recently passed to `check`, or None if the window wasn't eligible to be saved."
+
+    pending_since: float
+    "The time `pending` was first seen."
+
+    reported: bool
+    "True if `pending` has already been returned by `check`."
+
+    def __init__(self) -> None:
+        self.pending = None
+        self.pending_since = 0.0
+        self.reported = False
+
+    def check(self, geometry: object | None, now: float) -> object | None:
+        """
+        Called with the current window geometry, a value compared by equality, or None if the window
+        shouldn't be saved (because it's fullscreen, maximized, minimized, or hidden). `now` is the
+        current time, in seconds.
+
+        Returns `geometry` once it has been passed in unchanged for `WINDOW_GEOMETRY_STABLE_TIME`
+        seconds, and None otherwise. Each stable geometry is returned only once, so the caller saves it
+        once rather than on every call.
+        """
+
+        if geometry is None:
+            self.pending = None
+            return None
+
+        if geometry != self.pending:
+            self.pending = geometry
+            self.pending_since = now
+            self.reported = False
+            return None
+
+        if self.reported or now - self.pending_since < WINDOW_GEOMETRY_STABLE_TIME:
+            return None
+
+        self.reported = True
+        return geometry
 
 
 def displayable_by_tag(layer: str, tag: str) -> Displayable | None:
@@ -279,7 +376,9 @@ class Renderer:
 
     A Renderer is responsible for updating the renpy.game.preferences.fullscreen
     and renpy.game.preferences.physical_size preferences, when these are
-    changed from outside the game.
+    changed from outside the game. The GL2 renderer also saves the window
+    position, and saves the size and position only once they have stayed the
+    same for WINDOW_GEOMETRY_STABLE_TIME seconds.
 
     A renderer has an info dict, that contains the keys from pygame.display.Info(),
     and then:
@@ -335,6 +434,12 @@ class Renderer:
         using renpy.game.preferences.fullscreen.
         """
 
+    def get_vsync(self):
+        """
+        Returns True if drawing is synchronized to the display's refresh,
+        and False otherwise.
+        """
+
     def can_block(self):
         """
         Returns True if we can block to wait for input, False if the screen
@@ -365,7 +470,7 @@ class Renderer:
         if surf in self.texture_cache:
             del self.texture_cache[surf]
 
-    def load_texture(self, surf, transient=False):
+    def load_texture(self, surf, transient=False, properties={}):
         """
         Loads a surface into a texture.
 
@@ -550,6 +655,7 @@ class Interface:
 
         self.old_scene = {}
         self.transition = {}
+        self.transition_priority: dict[str | None, int] = {}
         self.suppress_transition = False
         self.quick_quit = False
         self.force_redraw = False
@@ -586,9 +692,11 @@ class Interface:
         self.time_event = pygame.event.Event(TIMEEVENT, {"modal": False})
         self.redraw_event = pygame.event.Event(REDRAW)
 
-        # Are we focused?
         self.mouse_focused = True
+        "True if mouse events belong to this window."
+
         self.keyboard_focused = True
+        "True if keyboard events belong to this window."
 
         # Properties for each layer.
         self.layer_properties = {}
@@ -666,6 +774,28 @@ class Interface:
         # Should we reset the display?
         self.display_reset = False
 
+        # True to make the next display reset destroy the GL context and create a new one, rather than reuse the
+        # current one. Set on Windows when the window is restored from being minimized, since the context can be
+        # broken then without SDL reporting it. Consumed by the next full reset of the GL2 renderer.
+        self.gl_context_force_new = False
+
+        # True when the GL context may have kept its handle but lost its objects, as a WebGL context does when the
+        # browser restores it, or a context SDL reports replacing does. Consumed by the next full reset of the GL2
+        # renderer, which then treats the context as new.
+        self.gl_context_objects_lost = False
+
+        # True between WINDOWMINIMIZED and the WINDOWRESTORED or WINDOWMAXIMIZED that follows it.
+        self.window_minimized = False
+
+        # True when the mobile reload save is waiting to be deleted after the app returned to the foreground.
+        self.mobile_unlink_pending = False
+
+        # The number of frames that must still be drawn with the restored display before the reload save is deleted.
+        self.mobile_unlink_frames = 0
+
+        # The earliest time (from get_time) at which the reload save may be deleted.
+        self.mobile_unlink_time = 0.0
+
         # Should we profile the next frame?
         self.profile_once = False
 
@@ -706,11 +836,17 @@ class Interface:
         # If in text editing mode, the current text editing event.
         self.text_editing = None
 
-        # The text rectangle after the current draw.
-        self.text_rect = None
+        self.text_editing_candidates: IMECandidates | None = None
+        "The IME candidate list to display, or None if there is none."
 
-        # The text rectangle after the previous draw.
-        self.old_text_rect = None
+        self.old_text_rect: tuple[float, float, float, float] | None = None
+        "The text rectangle after the previous draw."
+
+        self.text_rect: tuple[float, float, float, float] | None = None
+        "The text rectangle after the current draw."
+
+        self.ime_text_rect: tuple[float, float, float, float] | None = None
+        "The most recent text rectangle, used to place the IME candidate list during rendering."
 
         # Are we a touchscreen?
         self.touch = renpy.exports.variant("touch")
@@ -733,11 +869,6 @@ class Interface:
 
         self.safe_mode = get_safe_mode()
         renpy.safe_mode_checked = True
-
-        # A scale factor used to compensate for the system DPI.
-        self.dpi_scale = self.setup_dpi_scaling()
-
-        renpy.display.log.write("DPI scale factor: %f", self.dpi_scale)
 
         # A time until which we should draw at maximum framerate.
         self.maximum_framerate_time = 0.0
@@ -765,13 +896,16 @@ class Interface:
         # Is this the first frame?
         self.first_frame = True
 
-        # Should prediction be forced? This causes the prediction coroutine to
+        # Should prediction be forced? This causes the prediction task to
         # be prioritized, and is set to False when it's done, when preloading
         # is done, or at the end of the interaction.
         self.force_prediction = False
+        self.texture_task: renpy.asynctask.Task | None = None
+        self.prediction_task: renpy.asynctask.Task | None = None
 
         # The number of interactions that have happened without processing an event.
         self.interaction_counter = 0
+        renpy.display.focus.clear_focus_changes_since_event()
 
         # This caches the mod field of the last event that has one, allowing keyboard
         # modifiers to be used with mouse and other events.
@@ -784,7 +918,7 @@ class Interface:
         # The previous state of the screensaver.
         self.last_screensaver = None
 
-        self.last_emscripten_preload_time: float = get_time()
+        self.last_emscripten_preload_time: float = time.perf_counter()
         """The last time an idle frame allowed an emscripten preload pass to run without stuttering."""
 
         try:
@@ -816,71 +950,12 @@ class Interface:
 
         atexit.register(restore_thread_optimization)
 
-    def setup_dpi_scaling(self):
-        if "RENPY_HIGHDPI" in os.environ:
-            return float(os.environ["RENPY_HIGHDPI"])
-
-        if not renpy.windows:
-            return 1.0
-
-        try:
-            import ctypes
-            from ctypes import c_void_p, c_int
-
-            ctypes.windll.user32.SetProcessDPIAware()
-
-            GetDC = ctypes.windll.user32.GetDC
-            GetDC.restype = c_void_p
-            GetDC.argtypes = [c_void_p]
-
-            ReleaseDC = ctypes.windll.user32.ReleaseDC
-            ReleaseDC.argtypes = [c_void_p, c_void_p]
-
-            GetDeviceCaps = ctypes.windll.gdi32.GetDeviceCaps
-            GetDeviceCaps.restype = c_int
-            GetDeviceCaps.argtypes = [c_void_p, c_int]
-
-            LOGPIXELSX = 88
-
-            dc = GetDC(None)
-            rv = GetDeviceCaps(dc, LOGPIXELSX) / 96.0
-            ReleaseDC(None, dc)
-
-            if rv < renpy.config.de_minimus_dpi_scale:
-                renpy.display.log.write("De minimus DPI scale, was %r", rv)
-                rv = 1.0
-
-            return rv
-
-        except Exception:
-            renpy.display.log.write("Could not determine DPI scale factor:")
-            renpy.display.log.exception()
-            return 1.0
-
     def get_display_layout(self):
         """
         Get the display layout. A list of rectangles that have monitors in them.
         """
 
-        rv = []
-        for i in range(pygame.display.get_num_video_displays()):
-            rv.append(pygame.display.get_display_bounds(i))
-
-        return tuple(rv)
-
-    def on_move(self, pos):
-        """
-        Called when the player moves the window.
-        """
-
-        if not (renpy.windows or renpy.macintosh or renpy.linux):
-            return
-
-        if renpy.game.preferences.fullscreen or renpy.game.preferences.maximized:
-            return
-
-        renpy.game.preferences.window_position = pos
-        renpy.game.preferences.window_position_layout = self.get_display_layout()
+        return tuple(pygame.display.get_display_bounds())
 
     def start(self):
         """
@@ -903,6 +978,7 @@ class Interface:
         renpy.display.presplash.end()
 
         # Initialize audio.
+        pygame.display.hint("SDL_APP_ID", (renpy.config.name or "Ren'Py Game").encode("utf-8"))
         pygame.display.hint("SDL_APP_NAME", (renpy.config.name or "Ren'Py Game").encode("utf-8"))
         pygame.display.hint("SDL_AUDIO_DEVICE_APP_NAME", (renpy.config.name or "Ren'Py Game").encode("utf-8"))
 
@@ -910,6 +986,9 @@ class Interface:
 
         # Initialize pygame.
         try:
+            if renpy.windows:
+                pygame.display.set_windows_dpi_awareness(renpy.config.windows_high_pixel_density)
+
             pygame.display.init()
             pygame.mouse.init()
         except Exception:
@@ -967,7 +1046,7 @@ class Interface:
             if ("default" not in self.cursor_cache) and (None in self.cursor_cache):
                 self.cursor_cache["default"] = self.cursor_cache[None]
 
-        s = "Total time until interface ready: {}s.".format(time.time() - import_time)
+        s = "Total time until interface ready: {}s.".format(time.perf_counter() - import_perf_time)
 
         if renpy.android and not renpy.config.log_to_stdout:
             print(s)
@@ -988,14 +1067,14 @@ class Interface:
         pygame.display.hint("SDL_TOUCH_MOUSE_EVENTS", "1")
         pygame.display.hint("SDL_MOUSE_TOUCH_EVENTS", "0")
         pygame.display.hint("SDL_EMSCRIPTEN_ASYNCIFY", "0")
-        pygame.display.hint("SDL_IME_SHOW_UI", "1")
+        # Ren'Py draws the IME composition and candidate list itself, as the
+        # native IME windows may be hidden when the game is fullscreen.
+        pygame.display.hint("SDL_IME_IMPLEMENTED_UI", "composition,candidates")
+        pygame.display.hint("SDL_ANDROID_BLOCK_ON_PAUSE", "0")
+        pygame.display.hint("SDL_MOUSE_DPI_SCALE_CURSORS", "1")
 
         if renpy.config.mouse_focus_clickthrough:
             pygame.display.hint("SDL_MOUSE_FOCUS_CLICKTHROUGH", "1")
-
-        # Needed for Ubuntu Unity.
-        wmclass = renpy.config.save_directory or os.path.basename(sys.argv[0])
-        os.environ["SDL_VIDEO_X11_WMCLASS"] = wmclass
 
         self.set_window_caption(force=True)
         self.set_icon()
@@ -1022,6 +1101,9 @@ class Interface:
         """
         Called after the first frame has been drawn.
         """
+
+        if renpy.emscripten:
+            emscripten.run_script(r"""presplashEnd();""")
 
         if renpy.android:
             from jnius import autoclass
@@ -1070,6 +1152,11 @@ class Interface:
                 pygame.display.set_icon(im)
             except renpy.webloader.DownloadNeeded:
                 pass
+
+            except Exception:
+                renpy.config.window_icon = None
+                renpy.display.log.write("Couldn't load window icon:")
+                renpy.display.log.exception()
 
     def set_window_caption(self, force=False):
         window_title = renpy.config.window_title
@@ -1210,6 +1297,9 @@ class Interface:
             pygame.key.set_text_input_rect(None)
             self.text_rect = None
             self.old_text_rect = None
+            self.ime_text_rect = None
+            self.text_editing = None
+            self.set_text_editing_candidates(None)
 
         self.display_reset = False
 
@@ -1224,6 +1314,8 @@ class Interface:
 
         # Force an interaction restart.
         self.restart_interaction = True
+        self.interaction_counter = 0
+        renpy.display.focus.clear_focus_changes_since_event()
 
         # True if we're doing a one-time profile.
         self.profile_once = False
@@ -1261,6 +1353,14 @@ class Interface:
         else:
             # Ensure we don't get stuck in fullscreen.
             renpy.game.preferences.fullscreen = False
+
+            # These platforms have only the one renderer, so the most likely
+            # reason it failed is that the device can't provide the context.
+            if renpy.android or renpy.ios or renpy.emscripten:
+                raise Exception(
+                    "Could not set video mode. Ren'Py requires OpenGL ES 3.0, which this device may not support."
+                )
+
             raise Exception("Could not set video mode.")
 
         renpy.session["renderer"] = draw.info["renderer"]
@@ -1288,7 +1388,7 @@ class Interface:
         if renpy.emscripten:
             emscripten.sleep(0)
 
-        now = time.time()
+        now = time.perf_counter()
 
         self.frame_times.append(now)
 
@@ -1553,14 +1653,14 @@ class Interface:
             return None
 
         start = self.transition_time.get(layer, self.frame_time) or self.frame_time
-        delay = getattr(transition, "delay", 0)
+        delay = getattr(transition, "delay", 0) or 0
 
         if (self.frame_time - start) < delay:
             return rv
 
         return None
 
-    def set_transition(self, transition, layer=None, force=False):
+    def set_transition(self, transition, layer=None, force=False, priority=0):
         """
         Sets the transition that will be performed as part of the next
         interaction.
@@ -1569,10 +1669,16 @@ class Interface:
         if self.suppress_transition and not force:
             return
 
+        old_priority = self.transition_priority.get(layer, None)
+        if (old_priority is not None) and (priority < old_priority):
+            return
+
         if transition is None:
             self.transition.pop(layer, None)
+            self.transition_priority.pop(layer, None)
         else:
             self.transition[layer] = transition
+            self.transition_priority[layer] = priority
 
     def event_peek(self, sleep=True):
         """
@@ -1647,6 +1753,36 @@ class Interface:
 
         return ev
 
+    def get_earliest_redraw_time(self, first_pass):
+        """
+        Vsync doesn't always limit the framerate. Some platforms stop waiting
+        for vsync when the window is minimized, hidden, or covered (notably
+        ANGLE on Direct3D 11, where DXGI reports the window as occluded), and
+        drivers can disable it. When vsync is requested, this limits drawing
+        to 5 fps when minimized or hidden, and otherwise to 1.5 times the
+        refresh rate of the window's display, but no lower than 90 fps. When
+        vsync is off, drawing is not limited.
+
+        Returns the time before which the screen should not be redrawn, or
+        None if it can be redrawn now.
+        """
+
+        if first_pass or not renpy.display.draw.get_vsync():
+            return None
+
+        if not pygame.display.get_active():
+            min_frame_duration = 1.0 / 5.0
+        else:
+            refresh_rate = pygame.display.get_refresh_rate()
+            min_frame_duration = 1.0 / max(1.5 * refresh_rate, 90.0)
+
+        rv = self.frame_time + min_frame_duration
+
+        if rv <= get_time():
+            return None
+
+        return rv
+
     def compute_overlay(self):
         if renpy.store.suppress_overlay:
             return
@@ -1694,14 +1830,14 @@ class Interface:
         if self.screenshot is None:
             renpy.exports.take_screenshot()
 
-        if self.quit_time > (time.time() - 0.75):
+        if self.quit_time > (time.perf_counter() - 0.75):
             renpy.exports.quit(save=True)
 
         if self.in_quit_event:
             renpy.exports.quit(save=True)
 
         if renpy.config.quit_action is not None:
-            self.quit_time = time.time()
+            self.quit_time = time.perf_counter()
 
             # Make the screen more suitable for interactions.
             renpy.exports.movie_stop(only_fullscreen=True)
@@ -1755,7 +1891,7 @@ class Interface:
     def is_mouse_visible(self):
         # Figure out if the mouse visibility algorithm is hiding the mouse.
         if (renpy.config.mouse_hide_time is not None) and (
-            self.mouse_event_time + renpy.config.mouse_hide_time < renpy.display.core.get_time()
+            self.mouse_event_time + renpy.config.mouse_hide_time < get_time()
         ):
             visible = False
         else:
@@ -1764,7 +1900,7 @@ class Interface:
         visible = visible and self.show_mouse and not (renpy.display.video.fullscreen)
 
         if renpy.store.mouse_visible == "always":
-             visible = True
+            visible = True
 
         return visible
 
@@ -1773,7 +1909,7 @@ class Interface:
         Return a list of possible mice that can be displayed, in priority order.
         """
 
-        rv = [ ]
+        rv = []
 
         mouse_kind = renpy.display.focus.get_mouse()
         if mouse_kind:
@@ -1784,12 +1920,12 @@ class Interface:
 
         rv.append(getattr(renpy.store, "default_mouse", "default"))
 
-        rv = [ i for i in rv if i is not None ]
+        rv = [i for i in rv if i is not None]
 
         if pygame.mouse.get_pressed()[0]:
-            new_rv = [ ]
+            new_rv = []
             for i in rv:
-                new_rv.extend([ "pressed_" + i, i ])
+                new_rv.extend(["pressed_" + i, i])
 
             rv = new_rv
 
@@ -1830,12 +1966,10 @@ class Interface:
 
         return mouse_kind
 
-
     def update_mouse(self, mouse_displayable):
         visible = self.is_mouse_visible()
 
         if mouse_displayable is not None:
-
             x, y = renpy.exports.get_mouse_pos()
 
             cursor_function = getattr(mouse_displayable, "_has_mouse_cursor", None)
@@ -1912,6 +2046,29 @@ class Interface:
         # auto-reload.
         renpy.loadsave.unlink_save("_reload-1")
 
+    def check_mobile_unlink(self):
+        """
+        Called after each frame is drawn. Once the app has returned to the foreground, the display reset has
+        succeeded, and the game has drawn MOBILE_UNLINK_FRAMES frames over at least MOBILE_UNLINK_DELAY seconds,
+        deletes the mobile reload save. Until then the save is kept, so a failure, a re-pause, or the activity
+        being destroyed while the display is restored leaves it for the next start to load.
+        """
+
+        if not self.mobile_unlink_pending:
+            return
+
+        # A new display reset (such as after a failed buffer swap) means the display isn't stable yet, so frames
+        # drawn before it don't count.
+        if self.display_reset:
+            self.mobile_unlink_frames = MOBILE_UNLINK_FRAMES
+            return
+
+        self.mobile_unlink_frames -= 1
+
+        if self.mobile_unlink_frames <= 0 and get_time() >= self.mobile_unlink_time:
+            self.mobile_unlink_pending = False
+            self.mobile_unlink()
+
     def check_android_start(self):
         """
         Delays until the android screen is visible, to ensure the
@@ -1936,7 +2093,12 @@ class Interface:
         Handles the SDL2 suspend process.
         """
 
-        if ev.type != pygame.APP_WILLENTERBACKGROUND:
+        # On Android, this event is only delivered because renpy.pygame.event stops timers from posting events
+        # as soon as SDL reports that the app is entering the background.
+        if ev.type != pygame.WILLENTERBACKGROUND:
+            return False
+
+        if not renpy.mobile:
             return False
 
         print("Pausing audio.")
@@ -1989,15 +2151,28 @@ class Interface:
         while True:
             ev = pygame.event.wait()
 
-            if ev.type == pygame.APP_TERMINATING:
+            if ev.type == pygame.TERMINATING:
                 sys.exit(0)
 
-            if ev.type == pygame.APP_DIDENTERFOREGROUND:
+            # SDL may replace the GL context while resuming. The reset below must know, as the new context's
+            # handle may equal the old one's.
+            if ev.type == pygame.RENDERDEVICERESET:
+                self.gl_context_objects_lost = True
+
+            if ev.type == pygame.DIDENTERFOREGROUND:
                 break
+
+        # Take the event now, as the reset below handles it. Left queued, it would make the next reset treat the
+        # rebuilt context as replaced too, abandoning objects still in use.
+        if pygame.event.get(pygame.RENDERDEVICERESET):
+            self.gl_context_objects_lost = True
 
         print("Entering foreground. -------------------------------------------")
 
-        self.mobile_unlink()
+        # Keep the reload save until the display has been restored and the game is stable.
+        self.mobile_unlink_pending = True
+        self.mobile_unlink_frames = MOBILE_UNLINK_FRAMES
+        self.mobile_unlink_time = get_time() + MOBILE_UNLINK_DELAY
 
         pygame.time.set_timer(PERIODIC, PERIODIC_INTERVAL)
 
@@ -2051,7 +2226,39 @@ class Interface:
         if ev is None:
             return False
         else:
-            return ev.type in (pygame.TEXTINPUT, pygame.TEXTEDITING)
+            return ev.type in (pygame.TEXTINPUT, pygame.TEXTEDITING, pygame.TEXTEDITINGCANDIDATES)
+
+    def set_text_editing_candidates(self, candidates: "IMECandidates | None"):
+        """
+        Sets the IME candidate list, restarting the interaction so the
+        candidate screen is updated if it changed.
+        """
+
+        if candidates == self.text_editing_candidates:
+            return
+
+        self.text_editing_candidates = candidates
+        self.update_ime_candidates_screen()
+        renpy.exports.restart_interaction()
+
+    def update_ime_candidates_screen(self):
+        """
+        Shows or hides the screen that displays the IME candidate list, to
+        match the current candidate list.
+        """
+
+        if not renpy.display.screen.has_screen("_ime_candidates"):
+            return
+
+        shown = renpy.exports.get_screen("_ime_candidates") is not None
+
+        if self.text_editing_candidates is not None and not shown:
+            renpy.exports.show_screen("_ime_candidates", _transient=True)
+            renpy.exports.restart_interaction()
+
+        elif self.text_editing_candidates is None and shown:
+            renpy.exports.hide_screen("_ime_candidates")
+            renpy.exports.restart_interaction()
 
     def update_text_rect(self):
         """
@@ -2062,9 +2269,18 @@ class Interface:
             self.text_rect = renpy.store._text_rect
 
         if self.text_rect is not None:
-            not_shown = pygame.key.has_screen_keyboard_support() and not pygame.key.is_screen_keyboard_shown()
-            if self.touch_keyboard:
-                not_shown = renpy.exports.get_screen("_touch_keyboard") is None
+            self.ime_text_rect = self.text_rect
+
+        # There is an active text input.
+        if self.keyboard_focused and self.text_rect is not None:
+            need_restart = not pygame.key.text_input_active()
+
+            # System IME could be closed by user while keeping text input active.
+            if pygame.key.has_screen_keyboard_support() and not pygame.key.is_screen_keyboard_shown():
+                need_restart = True
+
+            if need_restart:
+                pygame.key.start_text_input()
 
             if self.old_text_rect != self.text_rect:
                 x, y, w, h = self.text_rect
@@ -2073,27 +2289,33 @@ class Interface:
                 rect = (x0, y0, x1 - x0, y1 - y0)
 
                 pygame.key.set_text_input_rect(rect)
+                self.old_text_rect = self.text_rect
 
-            if not self.old_text_rect or not_shown:
-                pygame.key.start_text_input()
+            # Show the virtual touch keyboard if necessary.
+            if self.touch_keyboard and renpy.exports.get_screen("_touch_keyboard") is None:
+                renpy.exports.restart_interaction()  # required in mobile mode
+                renpy.exports.show_screen(
+                    "_touch_keyboard",
+                    # not 'overlay' as it conflicts with console
+                    _transient=True,
+                )
 
-                if self.touch_keyboard:
-                    renpy.exports.restart_interaction()  # required in mobile mode
-                    renpy.exports.show_screen(
-                        "_touch_keyboard",
-                        # not 'overlay' as it conflicts with console
-                        _transient=True,
-                    )
+            # Show the IME candidate list if it was hidden at the end of an interaction.
+            self.update_ime_candidates_screen()
 
-        else:
-            if self.old_text_rect:
-                pygame.key.stop_text_input()
-                pygame.key.set_text_input_rect(None)
+        # Text input is no longer active.
+        elif self.old_text_rect:
+            pygame.key.stop_text_input()
+            pygame.key.set_text_input_rect(None)
 
-                if self.touch_keyboard:
-                    renpy.exports.hide_screen("_touch_keyboard")
+            self.text_editing = None
+            self.ime_text_rect = None
+            self.set_text_editing_candidates(None)
 
-        self.old_text_rect = self.text_rect
+            if self.touch_keyboard:
+                renpy.exports.hide_screen("_touch_keyboard")
+
+            self.old_text_rect = None
 
     def maximum_framerate(self, t):
         """
@@ -2148,6 +2370,7 @@ class Interface:
                 i()
 
             self.interaction_counter = 0
+            renpy.display.focus.clear_focus_changes_since_event()
 
             repeat = True
             rv = None
@@ -2158,7 +2381,10 @@ class Interface:
                 self.interaction_counter += 1
 
                 if self.interaction_counter == 100 and renpy.config.developer:
-                    raise Exception("renpy.restart_interaction() was called 100 times without processing any input.")
+                    raise Exception(
+                        "renpy.restart_interaction() was called 100 times without processing any input.\n"
+                        + renpy.display.focus.summarize_focus_changes_since_event()
+                    )
 
                 repeat, rv = self.interact_core(
                     preloads=preloads,
@@ -2227,114 +2453,112 @@ class Interface:
 
             renpy.plog(2, "after gc")
 
-    def idle_frame(self, expensive):
+
+    def run_gc_task(self):
         """
-        Tasks that are run during "idle" frames.
+        Runs garbage collection as a cooperative task.
         """
 
-        if expensive:
-            renpy.plog(1, "start idle_frame (expensive)")
-        else:
-            renpy.plog(1, "start idle_frame (inexpensive)")
+        yield from ()
+        self.consider_gc()
 
-        # We want this to include the GC time, so we don't predict on
-        # frames where we GC.
-        start = get_time()
+    def run_texture_task(self):
+        """
+        Tasks that are run to manage textures.
+        """
 
-        step = 1
+        assert renpy.display.draw is not None
 
-        while True:
-            if self.event_peek(False) and not self.force_prediction:
-                break
+        while renpy.display.draw.ready_one_texture():
+            yield
 
-            if not expensive:
-                if get_time() > (start + 0.0005):
-                    break
+    def run_prediction_task(self, root_widget: Displayable):
+        """
+        Tasks that are run to predict images.
+        """
 
-            # Step 1: Run gc.
-            if step == 1:
-                self.consider_gc()
-                step += 1
+        try:
+            yield from renpy.display.predict.prediction_task(root_widget)
 
-            # Step 2: Push textures to GPU.
-            elif step == 2:
-                renpy.display.draw.ready_one_texture()
-                step += 1
+            if renpy.emscripten:
+                yield from renpy.display.im.cache.preload_thread_pass()
 
-            # Step 3: Predict more images.
-            elif step == 3:
-                if not self.prediction_coroutine:
-                    step += 1
-                    continue
+            if renpy.display.im.cache.done():
+                self.force_prediction = False
 
-                try:
-                    result = self.prediction_coroutine.send(expensive)
-                except ValueError:
-                    # Saw this happen once during a quit, giving a
-                    # ValueError: generator already executing
-                    result = None
+        except Exception as e:
+            if renpy.config.debug_prediction:
+                raise
+        finally:
+            renpy.display.predict.predicting = False
 
-                if result is None:
-                    self.prediction_coroutine = None
-                    step += 1
+    def run_filesystem_task(self):
+        """
+        Cooperative tasks that touch the filesystem.
+        """
 
-                elif result is False:
-                    if not expensive:
-                        step += 1
+        if not self.did_autosave:
+            renpy.loadsave.autosave()
+            self.did_autosave = True
 
-            # Step 4: Preload images (on emscripten)
-            elif step == 4:
-                if renpy.emscripten:
-                    if expensive:
-                        allow_preload = True
-                        self.last_emscripten_preload_time = get_time()
-                    elif renpy.config.emscripten_preload_timeout is None:
-                        allow_preload = False
-                    elif get_time() - self.last_emscripten_preload_time > renpy.config.emscripten_preload_timeout:
-                        allow_preload = True
-                    else:
-                        allow_preload = False
+            yield
 
-                    if allow_preload:
-                        try:
-                            renpy.display.im.cache.in_preload_pass = True
-                            renpy.display.im.cache.preload_thread_pass()
-                        finally:
-                            renpy.display.im.cache.in_preload_pass = False
-
-                step += 1
-
-            # Step 5: Autosave.
-            elif step == 5:
-                if not self.did_autosave:
-                    renpy.loadsave.autosave()
-                    self.did_autosave = True
-
-                step += 1
-
-            # Step 6: Persistent data.
-            elif step == 6:
-                if not self.did_persistent:
-                    if renpy.emscripten:
-                        renpy.persistent.update()
-                    else:
-                        renpy.persistent.check_update()
-
-                    self.did_persistent = True
-
-                step += 1
-
+        if not self.did_persistent:
+            if renpy.emscripten:
+                yield from renpy.persistent.update_task()
             else:
-                # Check to see if preloading has finished
-                if renpy.display.im.cache.done():
-                    self.force_prediction = False
+                yield from renpy.persistent.check_update_task()
 
-                break
+            self.did_persistent = True
+
+            yield
+
+    def start_tasks(self, root_widget: Displayable):
+        """
+        Starts the cooperative tasks.
+        """
+
+        renpy.asynctask.create_task(self.run_gc_task())
+        self.prediction_task = renpy.asynctask.create_task(self.run_prediction_task(root_widget))
+        renpy.asynctask.create_task(self.run_filesystem_task())
+
+    def run_tasks(self, expensive):
+        """
+        Runs cooperative tasks.
+        """
+
+        if self.texture_task is None or self.texture_task.done():
+            self.texture_task = renpy.asynctask.create_task(self.run_texture_task())
 
         if expensive:
-            renpy.plog(1, "end idle_frame (expensive)")
+            renpy.plog(1, "start tasks (expensive)")
         else:
-            renpy.plog(1, "end idle_frame (inexpensive)")
+            renpy.plog(1, "start tasks (inexpensive)")
+
+        minimum_prediction_time_ns = renpy.config.minimum_prediction_time_ns
+
+        while renpy.asynctask.run_for_ns(minimum_prediction_time_ns):
+
+            if not expensive and not self.force_prediction:
+                break
+
+            if self.event_peek(False):
+                break
+
+        if (
+            self.force_prediction
+            and self.prediction_task is not None
+            and self.prediction_task.done()
+            and not self.prediction_task.cancelled()
+            and renpy.display.im.cache.done()
+        ):
+            self.force_prediction = False
+
+        if expensive:
+            renpy.plog(1, "end tasks (expensive)")
+        else:
+            renpy.plog(1, "end tasks (inexpensive)")
+
 
     # This gets assigned below.
     take_layer_displayable = None
@@ -2345,7 +2569,7 @@ class Interface:
         trans_pause=False,
         suppress_overlay=False,
         suppress_underlay=False,
-        mouse: str|None = None,
+        mouse: str | None = None,
         preloads=[],
         roll_forward=None,
         pause=None,
@@ -2417,6 +2641,7 @@ class Interface:
                 self.transition_time[k] = None
 
         self.transition.clear()
+        self.transition_priority.clear()
 
         # Safety condition, prevents deadlocks.
         if trans_pause:
@@ -2461,6 +2686,7 @@ class Interface:
         # Tick time forward.
         renpy.display.im.cache.tick()
         renpy.text.text.text_tick()
+        renpy.asynctask.reset()
         renpy.display.predict.reset()
         renpy.gl2.gl2shadercache.shader_part_filter_cache.clear()
 
@@ -2674,8 +2900,8 @@ class Interface:
                 if mouse_displayable is not None:
                     root_widget.add(mouse_displayable, 0, 0)
 
-        self.prediction_coroutine = renpy.display.predict.prediction_coroutine(root_widget)
-        self.prediction_coroutine.send(None)
+        # Ready the cooperative tasks that run once per interaction restart.
+        self.start_tasks(root_widget)
 
         # Clean out the registered adjustments.
         renpy.display.behavior.adj_registered.clear()
@@ -2784,14 +3010,59 @@ class Interface:
                 if renpy.emscripten or os.environ.get("RENPY_SIMULATE_DOWNLOAD", False):
                     renpy.webloader.process_downloaded_resources()
 
+                # Handle a pending suspend before touching the display: on Android, recreating the window or
+                # GL context while paused blocks, and fails if the activity is destroyed meanwhile.
+                # This repeats, since the app may have been sent to the background again while it was resuming.
+                while renpy.mobile:
+                    suspend_events = []
+
+                    # event_peek may have already taken the suspend event off the queue.
+                    if self.pushed_event is not None and self.pushed_event.type == pygame.WILLENTERBACKGROUND:
+                        suspend_events.append(self.pushed_event)
+                        self.pushed_event = None
+
+                    suspend_events.extend(pygame.event.get(pygame.WILLENTERBACKGROUND))
+
+                    if not suspend_events:
+                        break
+
+                    for suspend_ev in suspend_events:
+                        self.check_suspend(suspend_ev)
+
                 avoid_draw = False
+
+                # This becomes true if we did a redraw this cycle.
+                did_redraw = False
 
                 if renpy.emscripten:
                     avoid_draw = emscripten.run_script_int("webglContextLost")
 
                     if emscripten.run_script_int("webglContextRestored"):
                         self.display_reset = True
+                        self.gl_context_objects_lost = True
                         emscripten.run_script("webglContextRestored = false;")
+
+                # Never draw while the window's OpenGL context isn't current. On Android, SDL releases the context
+                # when it pauses the app, after queuing WILLENTERBACKGROUND: recreating the context then would block
+                # until the app resumes, so skip the display until check_suspend has handled the event. Otherwise
+                # the context was lost some other way (such as SDL failing to restore it on resume), so reset the
+                # display, which recreates it before anything is drawn.
+                if not avoid_draw:
+                    window = pygame.display.get_window()
+
+                    if (
+                        window is not None
+                        and (window.get_window_flags() & pygame.WINDOW_OPENGL)
+                        and not pygame.display.gl_has_current_context()
+                    ):
+                        suspend_pending = (
+                            self.pushed_event is not None and self.pushed_event.type == pygame.WILLENTERBACKGROUND
+                        ) or pygame.event.peek(pygame.WILLENTERBACKGROUND)
+
+                        if suspend_pending:
+                            avoid_draw = True
+                        else:
+                            self.display_reset = True
 
                 if not avoid_draw:
                     for i in renpy.config.needs_redraw_callbacks:
@@ -2817,9 +3088,13 @@ class Interface:
                     if renpy.display.draw.update(force=self.display_reset):
                         needs_redraw = True
 
+                    # Limit the framerate, in case vsync doesn't.
+                    earliest_redraw_time = self.get_earliest_redraw_time(first_pass)
+
                     # Redraw the screen.
                     if self.force_redraw or (
                         (first_pass or not pygame.event.peek(ALL_EVENTS))
+                        and earliest_redraw_time is None
                         and renpy.display.draw.should_redraw(needs_redraw, first_pass, can_block)
                     ):
                         self.force_redraw = False
@@ -2832,6 +3107,7 @@ class Interface:
                         # Clean out the redraws, if we have to.
                         # renpy.display.render.kill_redraws()
 
+                        # Let draw set this to actual value.
                         self.text_rect = None
 
                         # Draw the screen.
@@ -2839,7 +3115,12 @@ class Interface:
 
                         renpy.audio.audio.advance_time()  # Sets the time of all video frames.
 
-                        self.draw_screen(root_widget, fullscreen_video, (not fullscreen_video) or video_frame_drawn)
+                        presented = (not fullscreen_video) or video_frame_drawn
+                        self.draw_screen(root_widget, fullscreen_video, presented)
+                        did_redraw = True
+
+                        if presented:
+                            self.check_mobile_unlink()
 
                         if first_pass:
                             if not self.interact_time:
@@ -2918,6 +3199,7 @@ class Interface:
                     and not self.get_ongoing_transition(None)
                 ):
                     self.transition.pop(None, None)
+                    self.transition_priority.pop(None, None)
                     self.ongoing_transition.pop(None, None)
                     self.transition_time.pop(None, None)
                     self.transition_from.pop(None, None)
@@ -2937,6 +3219,10 @@ class Interface:
                 if renpy.display.render.check_redraws():
                     needs_redraw = True
 
+                # Keep drawing until the mobile reload save is deleted, so a static screen can't keep it alive.
+                if self.mobile_unlink_pending:
+                    needs_redraw = True
+
                 # How many seconds until we timeout.
                 _timeout_in = 3600
 
@@ -2949,6 +3235,17 @@ class Interface:
                 if self.maximum_framerate_time > get_time():
                     can_block = False
 
+                # Delay the redraw until the next frame is allowed.
+                earliest_redraw_time = self.get_earliest_redraw_time(first_pass)
+
+                if earliest_redraw_time is not None and (
+                    needs_redraw
+                    or (not can_block)
+                    or self.mouse_move
+                    or renpy.display.video.playing()
+                    or redraw_time is not None
+                ):
+                    redraw_time = max(redraw_time or 0, earliest_redraw_time)
 
                 # Compute the redraw time and set the redraw timer.
                 if redraw_time is not None:
@@ -2966,14 +3263,12 @@ class Interface:
                         else:
                             pygame.time.set_timer(REDRAW, max(int(time_left * 1000), 1), once=True)
 
-                elif redraw_time is None:
-
+                else:
                     if old_redraw_time is not None:
                         pygame.time.set_timer(REDRAW, 0)
                     _redraw_in = 1.0
 
                 old_redraw_time = redraw_time
-
 
                 # Handle the timeout timer.
                 if not self.timeout_time:
@@ -2999,30 +3294,41 @@ class Interface:
                     if rv is not None:
                         return False, rv
 
-                if can_block or (frame >= renpy.config.idle_frame) or (self.force_prediction):
+                # Decide to run prediction.
+                if did_redraw and (can_block or (frame >= renpy.config.idle_frame) or (self.force_prediction)):
                     expensive = not (
                         needs_redraw or (_redraw_in < 0.2) or (_timeout_in < 0.2) or renpy.display.video.playing()
-                    )
+                    ) or self.force_prediction
 
-                    if self.force_prediction:
-                        expensive = True
-                        can_block = True
+                    self.run_tasks(expensive)
 
-                    self.idle_frame(expensive)
-
-                if needs_redraw or (not can_block) or self.mouse_move or renpy.display.video.playing():
-                    renpy.plog(1, "pre peek")
+                if earliest_redraw_time is not None:
+                    # The REDRAW timer will wake us when it's time to draw.
+                    renpy.plog(1, "pre framerate limit wait")
+                    ev = self.event_wait()
+                    renpy.plog(1, "post framerate limit wait {!r}", ev)
+                elif needs_redraw or (not can_block) or self.mouse_move or renpy.display.video.playing():
+                    renpy.plog(1, "pre event poll")
                     ev = self.event_poll()
-                    renpy.plog(1, "post peek {!r}", ev)
+                    renpy.plog(1, "post event poll {!r}", ev)
                 else:
                     renpy.plog(1, "pre wait")
                     ev = self.event_wait()
-                    renpy.plog(1, "post wait {!r}", ev)
+                    renpy.plog(1, "post event wait {!r}", ev)
 
                 self.interaction_counter = 0
+                renpy.display.focus.clear_focus_changes_since_event()
 
                 if ev.type == pygame.NOEVENT:
-                    if can_block and (not needs_redraw) and (not self.prediction_coroutine) and (not self.mouse_move):
+                    if avoid_draw:
+                        # Nothing can be drawn until the context comes back, so don't spin. On the web, SDL_Delay
+                        # doesn't yield to the browser, which has to run for the context to be restored.
+                        if renpy.emscripten:
+                            emscripten.sleep(10)
+                        else:
+                            pygame.time.wait(10)
+
+                    elif can_block and (not needs_redraw) and (not renpy.asynctask.has_tasks()) and (not self.mouse_move):
                         pygame.time.wait(1)
 
                     continue
@@ -3102,8 +3408,14 @@ class Interface:
                         self.text_editing = ev
                     else:
                         self.text_editing = None
+                        self.set_text_editing_candidates(None)
                 elif ev.type == pygame.TEXTINPUT:
                     self.text_editing = None
+                    self.set_text_editing_candidates(None)
+
+                elif ev.type == pygame.TEXTEDITINGCANDIDATES:
+                    self.set_text_editing_candidates(renpy.display.ime.IMECandidates.from_event(ev))
+                    continue
 
                 elif ev.type == pygame.KEYMAPCHANGED:
                     # Clear the mods when the keymap is changed, such as when
@@ -3121,7 +3433,7 @@ class Interface:
                 elif self.text_editing and ev.type in [pygame.KEYDOWN, pygame.KEYUP]:
                     continue
 
-                if ev.type == pygame.VIDEOEXPOSE:
+                if ev.type == pygame.WINDOWEXPOSED:
                     # Needed to force the display to redraw after expose in
                     # the software renderer.
 
@@ -3132,8 +3444,8 @@ class Interface:
                     continue
 
                 # Handle videoresize.
-                if ev.type == pygame.VIDEORESIZE:
-                    evs = pygame.event.get(pygame.VIDEORESIZE)
+                if ev.type == pygame.WINDOWRESIZED:
+                    evs = pygame.event.get(pygame.WINDOWRESIZED)
                     ev = evs[-1] if evs else ev
                     renpy.display.log.write("Resize event: %r", ev)
 
@@ -3144,9 +3456,9 @@ class Interface:
 
                     continue
 
-                # Handle window moves.
+                # Window moves are handled by the renderer, which saves the position once the window
+                # stops moving.
                 if ev.type == pygame.WINDOWMOVED:
-                    self.on_move(ev.pos)
                     continue
 
                 # If we're ignoring touch events, and get a mouse up, stop
@@ -3155,8 +3467,21 @@ class Interface:
                     self.ignore_touch = False
                     continue
 
+                # During tests, ignore the user's pointer entering or leaving the window. Otherwise,
+                # the test's simulated mouse events would be treated as if the mouse were elsewhere.
+                if (
+                    ev.type in (pygame.WINDOWMOUSELEAVE, pygame.WINDOWMOUSEENTER)
+                    and renpy.test.testexecution.is_in_test()
+                ):
+                    continue
+
                 # Merge mousemotion events.
                 if ev.type == pygame.MOUSEMOTION:
+
+                    # During tests, ignore user mouse motion events
+                    if renpy.test.testexecution.is_in_test() and not getattr(ev, "test", False):
+                        continue
+
                     xr, yr = ev.rel
                     relx += xr
                     rely += yr
@@ -3174,13 +3499,17 @@ class Interface:
                     if renpy.windows:
                         self.mouse_focused = True
 
+                if ev.type == pygame.MOUSEMOTION:
+                    if getattr(ev, "buttons", None) is None:
+                        ev.buttons = pygame.mouse.get_pressed()
+
                 # Handle mouse event time, and ignoring touch.
                 if (
                     ev.type == pygame.MOUSEMOTION
                     or ev.type == pygame.MOUSEBUTTONDOWN
                     or ev.type == pygame.MOUSEBUTTONUP
                 ):
-                    self.mouse_event_time = renpy.display.core.get_time()
+                    self.mouse_event_time = get_time()
 
                     if self.ignore_touch:
                         renpy.display.focus.mouse_handler(None, -1, -1, default=False)
@@ -3189,38 +3518,61 @@ class Interface:
                         renpy.display.render.redraw(mouse_displayable, 0)
 
                 # Handle focus notifications.
-                if ev.type == pygame.ACTIVEEVENT:
-                    if ev.state & 1:
-                        if not ev.gain:
-                            renpy.display.focus.clear_focus()
+                if ev.type == pygame.WINDOWMOUSELEAVE:
+                    renpy.display.focus.clear_focus()
 
-                        self.mouse_focused = ev.gain
+                    self.mouse_focused = False
 
-                        if mouse_displayable:
-                            renpy.display.render.redraw(mouse_displayable, 0)
+                    if mouse_displayable:
+                        renpy.display.render.redraw(mouse_displayable, 0)
 
-                    if ev.state & 2:
-                        self.keyboard_focused = ev.gain
+                elif ev.type == pygame.WINDOWMOUSEENTER:
+                    self.mouse_focused = True
 
-                        if not renpy.game.preferences.audio_when_unfocused and not renpy.emscripten:
-                            if not ev.gain:
-                                renpy.audio.audio.pause_all()
-                            else:
-                                renpy.audio.audio.unpause_all()
+                    if mouse_displayable:
+                        renpy.display.render.redraw(mouse_displayable, 0)
 
-                    # If the window becomes inactive as a result of this event
-                    # pause the audio according to preference
-                    if not renpy.game.preferences.audio_when_minimized and not renpy.emscripten:
-                        if not pygame.display.get_active() and not self.audio_paused:
-                            renpy.audio.audio.pause_all()
-                            self.audio_paused = True
-                        # If the window had not gone inactive or has regained activity
-                        # unpause the audio
-                        elif pygame.display.get_active() and self.audio_paused:
-                            renpy.audio.audio.unpause_all()
-                            self.audio_paused = False
+                elif ev.type == pygame.WINDOWFOCUSGAINED:
+                    self.keyboard_focused = True
+
+                    if not renpy.game.preferences.audio_when_unfocused and not renpy.emscripten:
+                        renpy.audio.audio.unpause_all()
 
                     pygame.key.set_mods(pygame.key.get_mods() & (pygame.KMOD_NUM | pygame.KMOD_CAPS))
+
+                elif ev.type == pygame.WINDOWFOCUSLOST:
+                    self.keyboard_focused = False
+
+                    if not renpy.game.preferences.audio_when_unfocused and not renpy.emscripten:
+                        renpy.audio.audio.pause_all()
+
+                elif ev.type == pygame.WINDOWMINIMIZED:
+                    self.window_minimized = True
+
+                    if not renpy.game.preferences.audio_when_minimized and not renpy.emscripten:
+                        renpy.audio.audio.pause_all()
+                        self.audio_paused = True
+
+                elif ev.type == pygame.WINDOWRESTORED or ev.type == pygame.WINDOWMAXIMIZED:
+                    # On Windows, the GL context can be broken after the window is restored from being
+                    # minimized, without SDL reporting it, so replace it.
+                    if self.window_minimized:
+                        self.window_minimized = False
+
+                        if renpy.windows:
+                            self.gl_context_force_new = True
+                            self.display_reset = True
+
+                    # unpause the audio
+                    if pygame.display.get_active() and self.audio_paused:
+                        renpy.audio.audio.unpause_all()
+                        self.audio_paused = False
+
+                elif ev.type == pygame.RENDERDEVICERESET:
+                    # SDL sends this when it had to replace the GL context (on Android, when the context couldn't be
+                    # restored on resume). The new context's handle may equal the old one's, so say so explicitly.
+                    self.display_reset = True
+                    self.gl_context_objects_lost = True
 
                 # This returns the event location. It also updates the
                 # mouse state as necessary.
@@ -3231,7 +3583,7 @@ class Interface:
                 if ev is None:
                     continue
 
-                if not self.mouse_focused or self.ignore_touch:
+                if (not self.mouse_focused and not renpy.test.testexecution.is_in_test()) or self.ignore_touch:
                     x = -1
                     y = -1
 
@@ -3299,6 +3651,7 @@ class Interface:
 
                         if renpy.display.behavior.map_event(ev, dismiss):
                             self.transition.pop(None, None)
+                            self.transition_priority.pop(None, None)
                             self.ongoing_transition.pop(None, None)
                             self.transition_time.pop(None, None)
                             self.transition_from.pop(None, None)

@@ -70,4 +70,3 @@ translate italian distribute_500b3e7f:
 
     # e "I hope that soon, yours will be one of them!"
     e ""
-

@@ -1,15 +1,15 @@
 {
-  "version": "8.5.3.26051504",
-  "source_revision": "39895c1e017f0b36ffea2447d97eccd69d76ee1c",
-  "build_revision": "renpy/renpy-build@renpy-8.5.3.26051504",
-  "url": "https://www.renpy.org/dl/8.5.3/renpy-8.5.3-sdk.zip",
-  "sha256": "ff57648f9c04f27e381c48af6d8e3ee3cdec296bed4d3831f47f09b0a71b505e",
+  "version": "8.6.2.26112614",
+  "source_revision": "b31387f3cdc2f642d65e4ecedbea2f47587d90cc",
+  "build_revision": "renpy/renpy-build@renpy-8.6.2.26112614",
+  "url": "https://www.renpy.org/dl/8.6.2/renpy-8.6.2-sdk.zip",
+  "sha256": "a740bb9c3268ebf9d78ea5f121c63ea6bcdfd7bd4ff6e5b139b8a8dbc56b6e97",
   "python": "3.12.7",
   "cython": "3.2.4",
-  "sdl": "2.0.20",
+  "sdl": "3.4.18",
   "abi_revision": "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922",
   "android": {
-    "renpy_build": "7bfab40c1174f622f644b24669afd5fb167fbb79",
+    "renpy_build": "e81edff3e5260a3bd505178126d1cc48aa4655f4",
     "python": "3.12.8",
     "ndk_url": "https://dl.google.com/android/repository/android-ndk-r29-linux.zip",
     "ndk_sha256": "4abbbcdc842f3d4879206e9695d52709603e52dd68d3c1fff04b3b5e7a308ecf",
@@ -17,8 +17,8 @@
     "cubism_sha256": "312b24904824568fd5d6ce13881f00ebcb81aa610e4964d3c28539f1bcbf4e87"
   },
   "ios": {
-    "url": "https://www.renpy.org/dl/8.5.3/renpy-8.5.3-renios.zip",
-    "sha256": "c4fae153e8276ed0faed5e84ea3e0b7c4bf337f0e3208e9130c6a41748a83b2b",
+    "url": "https://www.renpy.org/dl/8.6.2/renpy-8.6.2-renios.zip",
+    "sha256": "e3213e86476bc33cc6766f9ff36e2679272ad210dac3e5cd80e409ef6c2cfe5c",
     "python": "3.12.8",
     "metalangle": {
       "rev": "850c87ba5b744c7c39f30c66bacdc9648d15067a",
@@ -27,16 +27,16 @@
     }
   },
   "windows_x86_64": {
-    "libpython3.12.dll": "e964c5a8decf29db4cff43f5eb268f711b8a89e83375b44c14e6fcc2171d5e18",
-    "librenpython.dll": "36c48e7659c78a2223b4f69467eaeada71b995fd381a56264bf370fe67ddd757",
+    "libpython3.12.dll": "e83014654b6dc4ce04d6bae3335c136f615d9e54da475cdc971050f665285de7",
+    "librenpython.dll": "70244254126c9b3c3493f57d27d7402998c877bb5bf25390e4c017d6c979d442",
     "libwinpthread-1.dll": "eb5c64566c2935ff0709cf248d2036fa87acfb862ff722f7017a48fdc571bd3b",
     "libEGL.dll": "b20c1e14e42da55c13dad3c23a5060ca086eaf5b18b12ef5c60cd7e80276a9f2",
     "libGLESv2.dll": "2d171e91e1fe7205b76dd69ba9f7ddce7910283a5a5111c09c84f5db8c795a74"
   },
   "linux_x86_64": {
-    "librenpython.so": "2da80c126f8ed8262673de6263a9975e22fb292004446cb89fba45b18da39238"
+    "librenpython.so": "c658682b6c33e8ee3416c4ac85058aa9e2546f63932a17b0989435199ba21a52"
   },
   "mac_universal": {
-    "librenpython.dylib": "6a675b0605b1a7c82d24ca448fbaa76c1d17e2c18597c232469a534dd34b0dc3"
+    "librenpython.dylib": "9916cfe896409e654639f0a5884d89e971aca1912b4914d0a84098bcc1bf9b96"
   }
 }

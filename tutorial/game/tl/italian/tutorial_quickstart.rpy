@@ -1568,4 +1568,3 @@ translate italian strings:
     # game/tutorial_quickstart.rpy:591
     old "Guy Shy"
     new "Timido"
-

@@ -322,7 +322,9 @@ def _cleanup():
         finish(renpy.importer.quit_importer)
         renpy.display.info = None
         renpy.loader.loadable_cache.clear()
-        renpy.python.old_py_compile_cache.clear()
+        # reload_all rotates both cache generations for the same game.
+        # A new host session may instead open a different game.
+        renpy.python.compile_cache = renpy.python.CompileCache()
     else:
         for name, action in (("renpy.audio.audio", "quit"), ("renpy.display.im", None)):
             module = sys.modules.get(name)

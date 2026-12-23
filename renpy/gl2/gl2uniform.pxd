@@ -23,6 +23,7 @@
 from renpy.uguu.gl cimport *
 from renpy.gl2.gl2draw cimport GL2DrawingContext
 from renpy.gl2.gl2model cimport GL2Model
+from renpy.gl2.gl2statecache cimport GLStateCache
 
 cdef class Getter:
     """
@@ -54,3 +55,23 @@ cdef class Setter:
     "The getter that's used to get the data for this uniform."
 
     cdef object set(self, GL2DrawingContext context, value)
+
+
+cdef class SamplerSetter(Setter):
+
+    cdef int sampler
+    "The sampler number to use."
+
+    cdef unsigned long long bound_serial
+    "The state-cache reset serial when this program's sampler unit was last set."
+
+    cdef readonly str texture_wrap_key
+    "The key to use to look up the texture wrap mode."
+
+    cdef GLenum target_type
+    "The GLenum target to be used for this sampler"
+    
+    cdef readonly str texture_scaling_key
+    "The key to use to look up the texture scaling mode."
+
+    cdef void set_texture(self, GLStateCache cache, GLuint texture)

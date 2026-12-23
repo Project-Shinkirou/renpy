@@ -6,6 +6,7 @@ import textwrap
 
 import re
 
+
 def shaders(incdir="source/inc"):
 
     def p(s):
@@ -19,11 +20,10 @@ def shaders(incdir="source/inc"):
     parts = list(renpy.gl2.gl2shadercache.shader_part.values())
     parts.sort(key=lambda x: x.name)
 
-    vertex_priorities = [ ]
-    fragment_priorities = [ ]
+    vertex_priorities = []
+    fragment_priorities = []
 
     for sp in parts:
-
         if sp.name == "renpy.ftl":
             continue
 
@@ -37,20 +37,16 @@ def shaders(incdir="source/inc"):
     vertex_priorities.sort()
 
     with open(os.path.join(incdir, "shadervertexpriorities"), "w") as outf:
-
         for prio, name in vertex_priorities:
             p("| %d. :ref:`%s <shader-%s>`" % (prio, name, name))
 
     with open(os.path.join(incdir, "shaderfragmentpriorities"), "w") as outf:
-
         for prio, name in fragment_priorities:
             p("| %d. :ref:`%s <shader-%s>`" % (prio, name, name))
 
     with open(os.path.join(incdir, "shadersource"), "w") as outf:
-
         # Shaders.
         for sp in parts:
-
             if sp.name == "renpy.ftl":
                 continue
 
@@ -69,13 +65,30 @@ def shaders(incdir="source/inc"):
 
                 indented(sp.raw_variables)
 
-            if sp.vertex_functions or sp.fragment_functions:
-                raise Exception("Can't doc functions yet.")
+            if sp.uniform_defaults:
+                p("Defaults::")
+                p("")
+
+                for k, v in sorted(sp.uniform_defaults.items()):
+                    if callable(v):
+                        p(f"    {k} = {getattr(v, '__name__', repr(v))}()")
+                    else:
+                        p(f"    {k} = {v!r}")
+
+                p("")
+
+            if sp.vertex_functions:
+                p("Vertex functions::")
+                indented(sp.vertex_functions)
 
             for prio, _, s in sorted(sp.vertex_parts):
                 p("Vertex shader (priority %d)::" % prio)
 
                 indented(s)
+
+            if sp.fragment_functions:
+                p("Fragment functions::")
+                indented(sp.fragment_functions)
 
             for prio, _, s in sorted(sp.fragment_parts):
                 p("Fragment shader (priority %d)::" % prio)
@@ -86,15 +99,13 @@ def shaders(incdir="source/inc"):
 def textshaders(incdir="source/inc"):
 
     with open(incdir + "/builtintextshaders", "w") as outf:
-
         for name, shader in sorted(renpy.config.textshaders.items()):
-
             if not shader.doc:
                 continue
 
             doc = textwrap.dedent(shader.doc)
 
-            uniforms = { }
+            uniforms = {}
 
             for u, v in shader.uniforms:
                 uniforms[u] = v

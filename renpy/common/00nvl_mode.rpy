@@ -303,6 +303,29 @@ init -1500 python:
 
     @renpy.pure
     class NVLCharacter(ADVCharacter):
+        """
+        :doc: nvl
+        :name: NVLCharacter
+
+        This is used to implement NVL. You should not call it directly, you should write::
+
+            define nvl = Character(kind=nvl)
+
+        There are three parameters that are specific to NVLCharacter:
+
+        `clear`
+            If true, then the NVL screen is cleared before this line is shown.
+
+        `page_ctc`
+            The CTC indicator to use when at the end of an NVL page. If None, then the value of :var:`config.nvl_page_ctc` is used.
+
+        `page_ctc_position`
+            The position of the CTC indicator used at the end of an NVL page. If None, then the value of :var:`config.nvl_page_ctc_position` is used.
+        """
+
+        # These store a specific page CTC indicator.
+        page_ctc = None
+        page_ctc_position = None
 
         def __init__(self,
                      who=renpy.character.NotSet,
@@ -312,10 +335,10 @@ init -1500 python:
             if kind is None:
                 kind = store.nvl
 
-            if "clear" in properties:
-                self.clear = properties.pop("clear")
-            else:
-                self.clear = kind.clear
+            self.clear = properties.pop("clear", getattr(kind, "clear", False))
+            self.page_ctc = properties.pop("page_ctc", getattr(kind, "page_ctc", None))
+            self.page_ctc_position = properties.pop("page_ctc_position", getattr(kind, "page_ctc_position", None))
+
 
             properties.setdefault("statement_name", "say-nvl")
 
@@ -365,13 +388,19 @@ init -1500 python:
 
         def do_display(self, who, what, multiple=None, retain=None, **display_args):
 
+            if renpy.is_warping():
+                return
+
             renpy.translation.check_language()
 
             page = self.clear or nvl_clear_next()
 
-            if config.nvl_page_ctc and page:
-                display_args["ctc"] = renpy.easy.displayable_or_none(config.nvl_page_ctc)
-                display_args["ctc_position"] = config.nvl_page_ctc_position
+            page_ctc = self.page_ctc if (self.page_ctc is not None) else config.nvl_page_ctc
+            page_ctc_position = self.page_ctc_position if (self.page_ctc_position is not None) else config.nvl_page_ctc_position
+
+            if page_ctc and page:
+                display_args["ctc"] = renpy.easy.displayable_or_none(page_ctc)
+                display_args["ctc_position"] = page_ctc_position
 
             if config.nvl_paged_rollback:
                 if page:
@@ -426,7 +455,8 @@ init -1500 python:
             self.add_history("nvl", who, what)
 
         def do_extend(self):
-            renpy.mode(self.mode)
+            if not renpy.is_warping():
+                renpy.mode(self.mode)
             store.nvl_list = store.nvl_list[:-1]
 
             self.pop_history()
@@ -590,12 +620,14 @@ python early hide:
     renpy.statements.register("nvl show",
                               parse=parse_nvl_show_hide,
                               execute=execute_nvl_show,
-                              lint=lint_nvl_show_hide)
+                              lint=lint_nvl_show_hide,
+                              strict_expression=True)
 
     renpy.statements.register("nvl hide",
                               parse=parse_nvl_show_hide,
                               execute=execute_nvl_hide,
-                              lint=lint_nvl_show_hide)
+                              lint=lint_nvl_show_hide,
+                              strict_expression=True)
 
     def parse_nvl_clear(l):
         if not l.eol():
@@ -612,5 +644,7 @@ python early hide:
     renpy.statements.register('nvl clear',
                               parse=parse_nvl_clear,
                               execute=execute_nvl_clear,
+                              warp=lambda parse: True,
                               scry=scry_nvl_clear,
-                              translatable=True)
+                              translatable=True,
+                              strict_expression=True)

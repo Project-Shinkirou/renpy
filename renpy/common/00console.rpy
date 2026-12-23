@@ -141,7 +141,7 @@ init -1500 python in _console:
     from reprlib import Repr
 
     class PrettyRepr(Repr):
-        _lookup = Repr._lookup | {
+        _lookup = getattr(Repr, "_lookup", {}) | {
             "RevertableList": "renpy.revertable",
             "RevertableSet": "renpy.revertable",
             "RevertableDict": "renpy.revertable",
@@ -211,7 +211,7 @@ init -1500 python in _console:
 
                 val = x[key]
                 if val is x:
-                    val = f"{left}{self.fillvalue}{right}"
+                    val_repr = f"{left}{self.fillvalue}{right}"
                 else:
                     val_repr = repr1(val, newlevel)
 
@@ -708,7 +708,7 @@ init -1500 python in _console:
                     error_lines = error.split("\n")
                     error_lines = [ l for l in error_lines if not l or l.strip(" ~^") ] # remove ^/~ only lines.
 
-                    he.result = "\n".join(error_lines).replace("{", "{{")
+                    he.result = "\n".join(error_lines)
                     he.update_lines()
                     he.is_error = True
 

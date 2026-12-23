@@ -99,7 +99,7 @@ def load_lines(filename, elided_filename):
     # Are we looking at a triple-quoted string?
 
     # Skip the BOM, if any.
-    if len(data) and data[0] == u'\ufeff':
+    if len(data) and data[0] == "\ufeff":
         pos += 1
 
     len_data = len(data)
@@ -111,7 +111,6 @@ def load_lines(filename, elided_filename):
 
     # Looping over the lines in the file.
     while pos < len_data:
-
         # The line number of the start of this logical line.
         start_number = number
 
@@ -124,61 +123,59 @@ def load_lines(filename, elided_filename):
         endpos = None
 
         while pos < len_data:
-
             startpos = pos
             c = data[pos]
 
-            if c == u'\n' and not parendepth:
-
+            if c == "\n" and not parendepth:
                 if endpos is None:
                     endpos = pos
 
                 lines[loc].end_delim = endpos + 1
 
-                while data[endpos - 1] in u' \r':
+                while data[endpos - 1] in " \r":
                     endpos -= 1
 
                 lines[loc].end = endpos
-                lines[loc].text = data[lines[loc].start:lines[loc].end]
-                lines[loc].full_text = data[lines[loc].start:lines[loc].end_delim]
+                lines[loc].text = data[lines[loc].start : lines[loc].end]
+                lines[loc].full_text = data[lines[loc].start : lines[loc].end_delim]
 
                 pos += 1
                 number += 1
                 endpos = None
                 break
 
-            if c == u'\n':
+            if c == "\n":
                 number += 1
                 endpos = None
 
-            if c == u"\r":
+            if c == "\r":
                 pos += 1
                 continue
 
             # Backslash/newline.
-            if c == u"\\" and data[pos + 1] == u"\n":
+            if c == "\\" and data[pos + 1] == "\n":
                 pos += 2
                 number += 1
                 continue
 
             # Parenthesis.
-            if c in u'([{':
+            if c in "([{":
                 parendepth += 1
 
-            if (c in u'}])') and parendepth:
+            if (c in "}])") and parendepth:
                 parendepth -= 1
 
             # Comments.
-            if c == u'#':
+            if c == "#":
                 endpos = pos
 
-                while data[pos] != u'\n':
+                while data[pos] != "\n":
                     pos += 1
 
                 continue
 
             # Strings.
-            if c in u'"\'`':
+            if c in "\"'`":
                 delim = c
                 pos += 1
 
@@ -190,13 +187,12 @@ def load_lines(filename, elided_filename):
                     triplequote = True
 
                 while pos < len_data:
-
                     c = data[pos]
 
-                    if c == u'\n':
+                    if c == "\n":
                         number += 1
 
-                    if c == u'\r':
+                    if c == "\r":
                         pos += 1
                         continue
 
@@ -206,7 +202,6 @@ def load_lines(filename, elided_filename):
                         continue
 
                     if c == delim:
-
                         if not triplequote:
                             pos += 1
                             break
@@ -215,7 +210,7 @@ def load_lines(filename, elided_filename):
                             pos += 3
                             break
 
-                    if c == u'\\':
+                    if c == "\\":
                         escape = True
 
                     pos += 1
@@ -224,9 +219,15 @@ def load_lines(filename, elided_filename):
 
                 continue
 
-            _word, _magic, end = renpy.lexer.match_logical_word(data, pos)
+            if spaces_pos := renpy.lexer.match_whitespace(data, pos):
+                pos = spaces_pos
+                continue
 
-            pos = end
+            if word_pos := renpy.lexer.match_logical_word(data, pos):
+                pos = word_pos
+                continue
+
+            pos += 1
 
 
 def ensure_loaded(filename):
@@ -487,6 +488,9 @@ def add_to_ast_before(code, filename, linenumber):
     """
     Adds `code`, which must be a textual line of Ren'Py code,
     before the given filename and line number.
+
+    Raises ValueError, with the parse errors as its message, if `code` can't
+    be parsed. The AST is left unchanged in that case.
     """
 
     nodes = nodes_on_line_at_or_after(filename, linenumber)
@@ -495,6 +499,12 @@ def add_to_ast_before(code, filename, linenumber):
     adjust_ast_linenumbers(old.filename, linenumber, 1)
 
     block, _init = renpy.game.script.load_string(old.filename, code, linenumber=linenumber)
+
+    if block is None:
+        # Undo the line number adjustment above, since nothing was added.
+        adjust_ast_linenumbers(old.filename, linenumber + 1, -1)
+
+        raise ValueError("\n\n".join(renpy.parser.get_parse_errors()))
 
     # Remove the return statement at the end of the block.
     ret_stmt = block.pop()

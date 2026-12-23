@@ -19,10 +19,10 @@
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-from dataclasses import dataclass
-import subprocess
 import os
+from dataclasses import dataclass
 
+global_testsuite_name = "global"
 
 @dataclass
 class TestReportSettings:
@@ -61,6 +61,12 @@ class TestSettings:
 
     maximum_framerate: bool = True
     """Use the maximum framerate (unlocked framerate) during tests."""
+
+    persist: bool | None = None
+    """
+    Whether the game keeps running after the tests finish, instead of quitting. None uses
+    `config.persist_after_tests`.
+    """
 
     overwrite_screenshots: bool = False
     """Whether to overwrite existing screenshots. If True, no comparison is done."""

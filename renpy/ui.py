@@ -55,6 +55,9 @@ class Action(renpy.object.Object):
     def get_tooltip(self):
         return None
 
+    def get_mouse(self):
+        return None
+
     def periodic(self, st):
         return
 
@@ -88,6 +91,9 @@ class BarValue(renpy.object.Object):
         return "bar", "vbar"
 
     def get_tooltip(self):
+        return None
+
+    def get_mouse(self):
         return None
 
 
@@ -814,7 +820,7 @@ class Choice(object):
     :name: renpy.Choice
     :args: (value, /, *args, **kwargs)
 
-    This encapsulates a menu choice with with arguments. The first positional argument is is the value
+    This encapsulates a menu choice with arguments. The first positional argument is the value
     that will be returned, and the other arguments are the arguments that will be passed to the choice
     screen.
 
@@ -1286,7 +1292,13 @@ def _imagemap(
     parts = []
 
     if ground:
-        rv.add(renpy.easy.displayable(ground))
+        ground = renpy.easy.displayable(ground)
+
+        if ground._duplicatable:
+            ground = ground._duplicate(None)
+            ground._unique()
+
+        rv.add(ground)
         parts.append(ground)
 
     box = renpy.display.layout.MultiBox(layout="fixed")
@@ -1437,7 +1449,7 @@ jumps = renpy.curry.curry(_jumps)
 
 
 def _jumpsoutofcontext(label):
-    raise renpy.game.JumpOutException(label)
+    renpy.exports.jump_out_of_context(label)
 
 
 jumpsoutofcontext = renpy.curry.curry(_jumpsoutofcontext)

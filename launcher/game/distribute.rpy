@@ -170,7 +170,7 @@ fix_dlc("renios", "renios")
 
         sha = hashlib.sha256()
 
-        with open(renpy.fsencode(fn), "rb") as f:
+        with open(fn, "rb") as f:
             while True:
 
                 data = f.read(8 * 1024 * 1024)
@@ -238,10 +238,16 @@ fix_dlc("renios", "renios")
             if self.name == "update/current.json":
                 return
 
-            if self.path in distributor.hash_cache:
-                digest = distributor.hash_cache[self.path]
-            else:
+            # Temporary files can be rewritten during a build, so the key includes
+            # the information that changes when that happens.
+            st = os.stat(self.path)
+            cache_key = (self.path, st.st_mtime_ns, st.st_size)
+
+            digest = distributor.hash_cache.get(cache_key, None)
+
+            if digest is None:
                 digest = hash_file(self.path)
+                distributor.hash_cache[cache_key] = digest
 
             hash.update(digest.encode("utf-8"))
 
@@ -475,7 +481,7 @@ fix_dlc("renios", "renios")
         def split_by_prefix(self, prefix):
             """
             Returns two filelists, one that contains all the files starting with prefix,
-            and one tht contains all other files.
+            and one that contains all other files.
             """
 
             yes = FileList()
@@ -563,7 +569,7 @@ fix_dlc("renios", "renios")
             # A map from a package to a unique update version hash.
             self.update_versions = { }
 
-            # A map from file to its hash.
+            # A map from a file's path, modification time, and size to its hash.
             self.hash_cache = { }
 
             # A map from a list of file lists and formats to a single integrated
@@ -608,13 +614,25 @@ fix_dlc("renios", "renios")
 
             if project.data['force_recompile']:
                 import compileall
+                import py_compile
 
-                compileall.compile_dir(
-                    os.path.join(config.renpy_base, "renpy"),
+                renpy_dir = os.path.join(config.renpy_base, "renpy")
+
+                # The .pyc files are validated by the hash of the source, as packaging and
+                # unpacking can change the timestamp of a .py file.
+                compiled = compileall.compile_dir(
+                    renpy_dir,
                     ddir="renpy/",
                     force=True,
                     quiet=True,
+                    optimize=0,
+                    invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
                 )
+
+                # An SDK that's installed read-only can't be recompiled, but can use the
+                # .pyc files it came with.
+                if not compiled and os.access(renpy_dir, os.W_OK):
+                    raise Exception("Could not compile the python files in {}.".format(renpy_dir))
 
             if project.dump.get("error", False):
                 raise Exception("Could not get build data from the project. Please ensure the project runs.")
@@ -771,7 +789,7 @@ fix_dlc("renios", "renios")
             if report_success:
                 self.reporter.info(_("All packages have been built.\n\nDue to the presence of permission information, unpacking and repacking the Linux and Macintosh distributions on Windows is not supported."))
 
-            if open_directory:
+            if open_directory and not renpy.is_in_test():
                 renpy.run(store.OpenDirectory(self.destination, absolute=True))
 
         def list_update_formats(self):
@@ -1025,7 +1043,7 @@ fix_dlc("renios", "renios")
             LICENSE_TXT = os.path.join(config.renpy_base, "LICENSE.txt")
 
             if os.path.exists(LICENSE_TXT):
-                self.add_file("renpy", "renpy/LICENSE.txt", LICENSE_TXT)
+                self.add_file("renpy android ios", "renpy/LICENSE.txt", LICENSE_TXT)
 
             if self.build["script_version"]:
 
@@ -1321,7 +1339,7 @@ fix_dlc("renios", "renios")
 
             self.reporter.info(message)
 
-            cmd = [ renpy.fsencode(i.format(**kwargs)) for i in command ]
+            cmd = [ i.format(**kwargs) for i in command ]
 
             # print("\"" + "\" \"".join(cmd) + "\"")
 
@@ -1562,7 +1580,9 @@ fix_dlc("renios", "renios")
 
             update = { variant : { "version" : self.update_versions[variant], "base_name" : self.base_name, "files" : update_files, "directories" : update_directories, "xbit" : update_xbit } }
 
-            update_fn = self.temp_filename(filename + ".update.json")
+            # Each format has its own file, as the threads building previous formats
+            # may still be reading theirs.
+            update_fn = self.temp_filename(filename + "." + format + ".update.json")
 
             if self.include_update and not format.startswith("app-"):
 
@@ -1696,7 +1716,7 @@ fix_dlc("renios", "renios")
                         "json_url" : self.base_name + "-" + variant + ".update.json",
                         })
 
-                    fn = renpy.fsencode(os.path.join(self.destination, self.base_name + "-" + variant + ".update"))
+                    fn = os.path.join(self.destination, self.base_name + "-" + variant + ".update")
 
                     if os.path.exists(fn):
                         os.unlink(fn)
@@ -1714,17 +1734,17 @@ fix_dlc("renios", "renios")
             if not isinstance(update_data, bytes):
                 update_data = update_data.encode("utf-8")
 
-            fn = renpy.fsencode(os.path.join(self.destination, "updates.json"))
+            fn = os.path.join(self.destination, "updates.json")
             with open(fn, "wb") as f:
                 f.write(update_data)
 
             # Write the signed file.
-            import ecdsa
+            import renpy.ecsign as ecdsa
 
             with open(self.find_update_pem(), "rb") as f:
                 signing_key = ecdsa.SigningKey.from_pem(f.read())
 
-            fn = renpy.fsencode(os.path.join(self.destination, "updates.ecdsa"))
+            fn = os.path.join(self.destination, "updates.ecdsa")
             with open(fn, "wb") as f:
                 f.write(signing_key.sign(update_data))
 
@@ -1735,7 +1755,7 @@ fix_dlc("renios", "renios")
                 return os.path.join(self.project.path, "update.pem")
 
         def make_key_pem(self):
-            import ecdsa
+            import renpy.ecsign as ecdsa
 
             with open(self.find_update_pem(), "rb") as f:
                 signing_key = ecdsa.SigningKey.from_pem(f.read())

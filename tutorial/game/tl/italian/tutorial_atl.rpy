@@ -648,4 +648,3 @@ translate italian strings:
     # game/tutorial_atl.rpy:285
     old "xpos .25 ypos .33"
     new "xpos .25 ypos .33"
-

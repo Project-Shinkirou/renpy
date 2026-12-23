@@ -12,8 +12,9 @@ packaged and ported to these devices.
 RAPT – the Ren'Py Android Packaging Tool – is a program, downloaded separately
 from Ren'Py, that creates an Android package for testing or release purposes.
 
-Ren'Py runs on Android 5.0 and later, though older devices may lack the
-resources to run larger games properly.
+Ren'Py runs on Android 5.0 and later, on devices that support OpenGL ES 3.0. It
+will not start on a device that only supports OpenGL ES 2.0. Older devices may
+also lack the resources to run larger games properly.
 
 Required Language
 =================
@@ -57,10 +58,6 @@ due to the Android software and hardware are:
 * The touchscreen is treated as if it was a mouse. However, it will
   only produce mouse events when the user is actively touching the
   screen.
-
-* Text input (such as :func:`renpy.input`) is limited to the input methods
-  that do not require completions to work. (Western languages probably work,
-  while other languages might not.)
 
 In addition, there are a few changes that may be necessary due to
 human factors:

@@ -1011,7 +1011,9 @@ class RollbackLog(renpy.object.Object):
 
         if retained is not None:
             retained.rollback_control()
+            retained.context = retained.context.rollback_copy()
             self.log.append(retained)
+            self.current = retained
 
         # Preserve come_from.
         if (label is not None) and (come_from is None):
@@ -1103,6 +1105,9 @@ class RollbackLog(renpy.object.Object):
 
         # Fix up old screens.
         renpy.display.screen.before_restart()
+
+        # Pose selections are unsaved and must not leak from the previous game state.
+        renpy.gl2.live2d.reset_pose_states()
 
         # Set us up as the game log.
         renpy.game.log = self

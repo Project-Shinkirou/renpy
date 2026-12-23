@@ -339,4 +339,3 @@ translate italian after_a_label_fb106a95:
 
     # e "Finally, certain characters are special. [[, {{, and \\ need to be doubled if included in text. The %% character should be doubled if used in dialogue."
     e ""
-

@@ -57,8 +57,9 @@ init -1600 python:
 
         # Accessibility.
         accessibility = [ 'shift_K_a' ],
-        self_voicing = [ 'alt_K_v', 'K_v' ],
+        self_voicing = [ 'alt_K_v', 'noshift_K_v' ],
         clipboard_voicing = [ 'alt_shift_K_c', 'shift_K_c' ],
+        screenreader_voicing = [ 'shift_K_v' ],
         debug_voicing = [ 'alt_shift_K_v', 'meta_shift_K_v' ],
         extra_voicing = [ '?' ],
 
@@ -292,6 +293,20 @@ init -1600 python:
 
     config.screenshot_pattern = os.environ.get("RENPY_SCREENSHOT_PATTERN", "screenshot%04d.png")
 
+    def _screenshot_to_clipboard():
+        """
+        Returns True if a screenshot taken with the screenshot key should be
+        copied to the clipboard. Copying is disabled by setting the
+        RENPY_SCREENSHOT_CLIPBOARD environment variable to 0.
+        """
+
+        import os
+
+        if os.environ.get("RENPY_SCREENSHOT_CLIPBOARD", "1") == "0":
+            return False
+
+        return _preferences.self_voicing != "clipboard"
+
     # Called to make a screenshot happen.
     def _screenshot_core():
         import os.path
@@ -330,8 +345,16 @@ init -1600 python:
             renpy.notify(__("Failed to save screenshot as %s.") % fn)
             return
 
+        try:
+            if _screenshot_to_clipboard():
+                renpy.put_clipboard_image_file(fn, absolute_path=True)
+        except Exception:
+            renpy.display.log.write("Failed to copy screenshot to clipboard.")
+            renpy.display.log.exception()
+
         if config.screenshot_callback is not None:
             config.screenshot_callback(fn)
+
 
     config.pre_screenshot_actions = [ ]
 
@@ -343,7 +366,12 @@ init -1600 python:
 
 
     def _screenshot_callback(fn):
-        renpy.notify(__("Saved screenshot as %s.") % fn)
+        message = __("Saved screenshot as %s.") % fn
+
+        if _screenshot_to_clipboard():
+            message += __(" Copied screenshot to clipboard.")
+
+        renpy.notify(message)
 
     config.screenshot_callback = _screenshot_callback
 
@@ -454,6 +482,7 @@ init -1100 python:
         memory_profile = _memory_profile,
         self_voicing = Preference("self voicing", "toggle"),
         clipboard_voicing = Preference("clipboard voicing", "toggle"),
+        screenreader_voicing = Preference("screenreader voicing", "toggle"),
         debug_voicing = Preference("debug voicing", "toggle"),
         extra_voicing = renpy.exports.speak_extra_alt,
         progress_screen = _progress_screen,
@@ -540,6 +569,16 @@ label _save_reload_game:
         renpy.utter_restart()
 
 label _load_reload_game:
+
+    python hide:
+
+        # On Android and iOS, the game is saved to _reload-1 when the app enters the background, and that save
+        # is deleted shortly after the app returns to the foreground and has restored its display. If the save
+        # exists when the app starts, the app was terminated while in the background or while returning from it,
+        # so load the save to return the player to where they were.
+        if (renpy.android or renpy.ios) and config.save_on_mobile_background:
+            if not renpy.session.get("_reload_slot", None) and renpy.can_load("_reload-1"):
+                renpy.session["_reload_slot"] = "_reload-1"
 
     if not renpy.session.get("_reload_slot", None):
         return

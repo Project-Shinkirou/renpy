@@ -72,12 +72,17 @@ init -1100 python:
         def get_sensitive(self):
             return config.has_sync
 
-init 1100 python:
+init 1100 python hide:
 
-    if config.savedir is not None:
-        config.extra_savedirs.append(config.savedir + "/sync")
-    else:
+    # This block is hidden so the import doesn't replace a game's own os variable.
+    import os
+
+    # An existing sync directory is used even when sync is disabled, so saves
+    # downloaded while it was enabled stay available.
+    if config.savedir is None:
         config.has_sync = None
+    elif config.has_sync or os.path.isdir(config.savedir + "/sync"):
+        config.extra_savedirs.append(config.savedir + "/sync")
 
 init -1100 python in _sync:
 
@@ -285,7 +290,12 @@ init -1100 python in _sync:
         url = config.sync_server + "/api/sync/v1/" + hashed
         url = url + "?game=" + hash_game()
 
-        error = upload_content(contents, url)
+        renpy.show_screen("sync_progress")
+
+        try:
+            error = upload_content(contents, url)
+        finally:
+            renpy.hide_screen("sync_progress")
 
         if error:
             report_error(error)
@@ -330,7 +340,12 @@ init -1100 python in _sync:
 
         url = config.sync_server + "/api/sync/v1/" + hashed
 
-        error, content = download_content(url)
+        renpy.show_screen("sync_progress")
+
+        try:
+            error, content = download_content(url)
+        finally:
+            renpy.hide_screen("sync_progress")
 
         if error:
             report_error(content)
@@ -545,3 +560,31 @@ init -1100:
 
         ## Right-click and escape answer "no".
         key "game_menu" action Return(False)
+
+
+    screen sync_progress():
+        style_prefix "sync"
+        layer config.interface_layer
+        zorder 100
+
+        frame:
+            style "sync_overlay"
+
+        frame:
+            xalign .5
+            yalign .5
+            xpadding gui._scale(40)
+            ypadding gui._scale(40)
+
+            vbox:
+                spacing gui._scale(30)
+
+                label _("Sync Progress"):
+                    xalign 0.5
+
+                bar value FetchProgressValue() xsize 0.5 xalign 0.5
+
+
+        ## Block right-click and escape, so the game menu can't be opened or
+        ## closed while the sync is in progress.
+        key "game_menu" action NullAction()

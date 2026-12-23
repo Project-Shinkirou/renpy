@@ -64,7 +64,7 @@ def report(msg, *args):
     else:
         out = ""
 
-    out += msg % args
+    out += (msg % args) if args else msg
     print("")
     print(out)
 
@@ -188,6 +188,9 @@ def try_compile(where, expr, additional=None):
         If given, an additional line of information that is added to the
         error message.
     """
+
+    if expr is None:
+        return
 
     try:
         renpy.python.py_compile(expr, "eval")
@@ -440,6 +443,9 @@ def check_hide(node):
 
 
 def check_with(node):
+    if node.expr is None:
+        return
+
     try_eval("a with statement or clause", node.expr, "Perhaps you forgot to declare, or misspelled, a transition?")
 
 
@@ -468,12 +474,13 @@ def quote_text(s):
     return '"' + s + '"'
 
 
-def text_checks(s):
-    if renpy.config.say_menu_text_filter is not None:
-        s = renpy.config.say_menu_text_filter(s)
+def text_checks(s, menu_text=False):
+    if (not menu_text) or renpy.config.use_menu_text_filter:
+        if renpy.config.say_menu_text_filter is not None:
+            s = renpy.config.say_menu_text_filter(s)
 
-    for f in renpy.config.say_menu_text_filters:
-        s = f(s)
+        for f in renpy.config.say_menu_text_filters:
+            s = f(s)
 
     msg = renpy.text.extras.check_text_tags(s, check_unclosed=args.check_unclosed_tags)
     if msg:
@@ -584,7 +591,7 @@ def check_menu(node):
         if c:
             try_compile("in the if clause of a menuitem", c)
 
-        text_checks(l)
+        text_checks(l, menu_text=True)
 
 
 def check_jump(node):
@@ -1011,7 +1018,6 @@ def check_unreachables(all_nodes):
                 if node in unreachable:
                     to_check.append(node)
 
-
         elif isinstance(node, Testcase):
             weakly_reachable.add(node)
 
@@ -1045,12 +1051,7 @@ def check_python_warnings():
     Reports Python warnings.
     """
 
-    warnings = []
-
-    for k, v in renpy.game.script.bytecode_newcache.items():
-        if isinstance(k, tuple) and k[0] == "warnings":
-            warnings.extend(v)
-
+    warnings = [w for value in renpy.python.compile_cache.warnings.values() for w in value]
     if not warnings:
         return
 

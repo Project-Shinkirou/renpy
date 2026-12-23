@@ -36,7 +36,10 @@ class absolute(float):
         return f"absolute({float.__repr__(self)})"
 
     # Special case, should return floats.
-    def __divmod__(self, value: float,):
+    def __divmod__(
+        self,
+        value: float,
+    ):
         return self // value, self % value
 
     def __rdivmod__(self, value: float):
@@ -188,7 +191,7 @@ class absolute(float):
         if isinstance(value, position):
             return value.relative * room + value.absolute
 
-        elif isinstance(value, (absolute, int)):
+        elif isinstance(value, _absolute_types):
             return value
 
         elif isinstance(value, float):
@@ -208,6 +211,7 @@ class absolute(float):
 
 
 _absolute = absolute
+_absolute_types = (absolute, int)
 
 
 @final
@@ -284,8 +288,7 @@ class position:
 
     def __eq__(self, other):
         if isinstance(other, position):
-            return self.absolute == other.absolute and \
-                   self.relative == other.relative
+            return self.absolute == other.absolute and self.relative == other.relative
 
         simple = self.simplify()
 

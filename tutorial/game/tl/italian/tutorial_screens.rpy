@@ -593,4 +593,3 @@ translate italian strings:
     # game/tutorial_screens.rpy:212
     old "I do."
     new ""
-

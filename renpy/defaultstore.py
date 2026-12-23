@@ -136,6 +136,7 @@ ImageReference = renpy.display.image.ImageReference
 DynamicImage = renpy.display.image.DynamicImage
 
 Image = renpy.display.im.image
+RawTexture = renpy.display.im.UnoptimizedTexture
 
 Frame = renpy.display.imagelike.Frame
 Borders = renpy.display.imagelike.Borders
@@ -445,6 +446,9 @@ _cache_pin_set = set()
 
 # Used to store displayables that should be predicted.
 _predict_set = set()
+
+# Used to store shader combinations that should be predicted.
+_predict_shader = set()
 
 # A map from a screen name to an (args, kwargs) tuple. The arguments and
 # keyword arguments can be

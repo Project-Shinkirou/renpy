@@ -52,21 +52,23 @@ from __future__ import print_function
 
 from libc.stdint cimport uintptr_t
 
-from renpy.pygame.rwobject cimport RWopsFromPython
-from sdl2 cimport SDL_RWops
+from renpy.pygame.iostream cimport open_io
+from renpy.pygame.sdl cimport SDL_IOStream
 
 cdef extern from "renpysound_core.h":
 
-    void RPS_play(int channel, SDL_RWops *rw, char *ext, char* name, int synchro_start, int fadein, int tight, double start, double end, float volume, object audio_filter)
-    void RPS_queue(int channel, SDL_RWops *rw, char *ext, char *name, int synchro_start, int fadein, int tight, double start, double end, float volume, object audio_filter)
+    void RPS_play(int channel, SDL_IOStream *rw, char *ext, char* name, int synchro_start, int fadein, int tight, double start, double end, float volume, object audio_filter)
+    void RPS_queue(int channel, SDL_IOStream *rw, char *ext, char *name, int synchro_start, int fadein, int tight, double start, double end, float volume, object audio_filter)
     void RPS_stop(int channel)
     void RPS_dequeue(int channel, int even_tight)
     int RPS_queue_depth(int channel)
+    int RPS_get_state(int channel)
     object RPS_playing_name(int channel)
     void RPS_fadeout(int channel, int ms)
     void RPS_pause(int channel, int pause)
     void RPS_unpause_all_at_start()
     void RPS_global_pause(int pause)
+    void RPS_seek(int channel, double position)
     int RPS_get_pos(int channel)
     double RPS_get_duration(int channel)
     void RPS_set_endevent(int channel, int event)
@@ -79,6 +81,7 @@ cdef extern from "renpysound_core.h":
     void RPS_advance_time()
     int RPS_video_ready(int channel)
     object RPS_read_video(int channel)
+    object RPS_read_video_yuv(int channel)
     void RPS_set_video(int channel, int video)
 
     void RPS_sample_surfaces(object, object)
@@ -107,9 +110,9 @@ def check_error():
     it raises.)
     """
 
-    e = RPS_get_error();
+    e = RPS_get_error()
     if len(e):
-        raise Exception(unicode(e, "utf-8", "replace"))
+        raise Exception(str(e, "utf-8", "replace"))
 
 
 def play(channel, file, name, synchro_start=False, fadein=0, tight=False, start=0, end=0, relative_volume=1.0, audio_filter=None):
@@ -143,15 +146,10 @@ def play(channel, file, name, synchro_start=False, fadein=0, tight=False, start=
         The audio filter to apply when the file is being played.
     """
 
-    cdef SDL_RWops *rw
-
     if audio_filter is not None:
         audio_filter.prepare(get_sample_rate())
 
-    rw = RWopsFromPython(file)
-
-    if rw == NULL:
-        raise Exception("Could not create RWops.")
+    cdef SDL_IOStream *rw = open_io(file).take()
 
     if tight:
         tight = 1
@@ -171,15 +169,10 @@ def queue(channel, file, name, synchro_start=False, fadein=0, tight=False, start
     The other arguments are as for play.
     """
 
-    cdef SDL_RWops *rw
-
     if audio_filter is not None:
         audio_filter.prepare(get_sample_rate())
 
-    rw = RWopsFromPython(file)
-
-    if rw == NULL:
-        raise Exception("Could not create RWops.")
+    cdef SDL_IOStream *rw = open_io(file).take()
 
     if tight:
         tight = 1
@@ -222,6 +215,14 @@ def queue_depth(channel):
     return RPS_queue_depth(channel)
 
 
+def get_state(channel):
+    """Returns the backend lifecycle state for `channel` as an integer."""
+
+    rv = RPS_get_state(channel)
+    check_error()
+    return rv
+
+
 def playing_name(channel):
     """
     Returns the `name`  argument of the playing sound. This was passed into
@@ -260,6 +261,13 @@ def global_pause(pause):
     """
 
     RPS_global_pause(pause)
+
+
+def seek(channel, position):
+    """Seeks the playing media on `channel` to `position` seconds."""
+
+    RPS_seek(channel, position)
+    check_error()
 
 
 def fadeout(channel, delay):
@@ -404,6 +412,12 @@ def read_video(channel):
     return rv.subsurface((FRAME_PADDING, FRAME_PADDING, w - FRAME_PADDING * 2, h - FRAME_PADDING * 2))
 
 
+def read_video_yuv(channel):
+    """Returns a capsule containing a packed YUV420 frame, or None."""
+
+    return RPS_read_video_yuv(channel)
+
+
 # No video will be played from this channel.
 NO_VIDEO = 0
 
@@ -413,7 +427,10 @@ NODROP_VIDEO = 1
 # The video will be played, allowing framedrops.
 DROP_VIDEO = 2
 
-def set_video(channel, video, loop=False):
+# Is it okay to give YUV frames?
+YUV_VIDEO = 4
+
+def set_video(channel, video, loop=False, yuv=False):
     """
     Sets a flag that determines if this channel will attempt to decode video.
 
@@ -422,15 +439,22 @@ def set_video(channel, video, loop=False):
 
     `loop`
         If true, the video file will loop.
+
+    `yuv`
+        If true, the video is eligible to be decoded in YUV format.
     """
 
     if video == NODROP_VIDEO:
-        RPS_set_video(channel, NODROP_VIDEO)
+        flags = NODROP_VIDEO
     elif video:
-        RPS_set_video(channel, DROP_VIDEO)
+        flags = DROP_VIDEO
     else:
-        RPS_set_video(channel, NO_VIDEO)
+        flags = NO_VIDEO
 
+    if yuv:
+        flags |= YUV_VIDEO
+
+    RPS_set_video(channel, flags)
 
 def init(freq, stereo, samples, status=False, equal_mono=False, linear_fades=False):
     """
@@ -445,7 +469,8 @@ def init(freq, stereo, samples, status=False, equal_mono=False, linear_fades=Fal
         Should we play in stereo (generally true).
 
     `samples`
-        The length of the sample buffer.
+        The requested length of the audio device buffer, in sample frames.
+        If 0, SDL chooses the length.
 
     `status`
         If true, the sound system will print errors out to the console.
@@ -544,7 +569,7 @@ def sample_surfaces(rgb, rgba):
     global rgba_surface
 
     rgb_surface = rgb
-    rgba_surface = rgb
+    rgba_surface = rgba
 
     RPS_sample_surfaces(rgb, rgba)
 

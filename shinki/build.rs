@@ -24,6 +24,7 @@ fn run() -> Result<()> {
     }
     let builtin_runtime = static_build || android;
     let source = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("CARGO_MANIFEST_DIR")?);
+    println!("cargo:rerun-if-changed=../scripts/generate_styles.py");
     let native_inputs = inputs::renpy(&source, &target, builtin_runtime)?;
     let runtime_root = native_inputs.static_root;
     if builtin_runtime {
@@ -255,8 +256,10 @@ fn run() -> Result<()> {
         ));
     }
     if !builtin_runtime {
-        let sdl_license = if target.contains("windows") { "COPYING.txt" } else { "LICENSE.txt" };
-        manifest.licenses.push(asset(sdl.with_file_name(sdl_license), "licenses/renpy/LICENSE-SDL2.txt"));
+        manifest.licenses.push(asset(
+            notices.join("LICENSE-SDL3.txt"),
+            "licenses/renpy/LICENSE-SDL3.txt",
+        ));
         manifest.licenses.push(asset(
             notices.join("LICENSE-CPython-target.txt"),
             "licenses/renpy/LICENSE-CPython-target.txt",
