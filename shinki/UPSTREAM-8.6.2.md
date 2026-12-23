@@ -31,12 +31,42 @@ and #195b38 after load. The four Python save migration tests passed.
 These are synthetic checks. No commercial save, video, suspend/resume,
 context-loss, performance or cross-version game validation was performed.
 
+## Locked Cargo build and Manager regression
+
+The old Cargo CMake cache selected SDL2 and SDK 8.5.3. After fixing input
+selection, verbose output exposed MSVC LNK1104 for python312_d.lib.
+The SDK uses release CPython, so both modules now use /MD in Debug as well.
+Only the build helper moves to CoreKit 255828e8ad56486d06a5a428d141aad2a0888ab3.
+The ABI stays at e1de471b. The original 8.5.3 and new 8.6.2 SDK manifest
+versions, URLs and hashes match their respective pins.
+
+    cargo build --locked --offline --manifest-path shinki/Cargo.toml --target-dir .git/lab/target -j2 -vv
+
+This run used a populated Cargo cache, CMAKE_BUILD_PARALLEL_LEVEL=2 and
+SHINKI_EMU_WORK_ROOT pointing to a private verified download cache. The
+native-shared core-build.json selected the installed Windows DLL. Manager
+0.7.0 replayed 33 messages over 620 samples with 476 frames acquired.
+The menu, choice, text input, save, change and load colors matched above.
+
+For the separate AV check copy fixtures/av.rpy to game/script.rpy in a
+fresh project. Generate its inputs in game/ and compile with SDK 8.6.2.
+
+    ffmpeg -f lavfi -i testsrc2=size=640x360:rate=12:duration=2 -c:v libvpx -threads 2 -deadline realtime bars.webm
+    ffmpeg -f lavfi -i sine=frequency=440:sample_rate=44100:duration=6 -threads 1 tone.wav
+
+For capture only, set SDL_AUDIO_DRIVER=disk, SDL_AUDIO_DISK_OUTPUT_FILE
+to a fresh absolute PCM path and SDL_AUDIO_DISK_TIMESCALE=1. Keep
+SDL_AUDIODRIVER=dummy for older backends. Run the same headless command
+without replay and with --frames 330 --capture-frame 30,60,120,150,210,270,320.
+The run acquired 128 frames. Adjacent captured images differed throughout.
+The 3,039,232 byte float32 stereo capture peaked at 0.08837. At 48 kHz,
+250 ms FFT windows showed 440 Hz, silence and 440 Hz again across the
+scripted music pause. This exercises channel pause, not OS sleep or GL loss.
+
 ## Release blockers
 
-Cargo --locked -j2 failed in the CMake stage without a specific diagnostic.
-CoreKit e1de471b inputs::renpy still selects renpy-sdk 8.5.3 and host sdl2.
-Version the SDK input and provide SDL3 include/SDL3 plus matching static
-archives before packaging. CMake now rejects a different SDK version.
+Static 8.6.2 builds require RENPY_STATIC_ROOT containing SDL3 headers,
+lib/libSDL3.a and the matching target Python and Ren’Py archives.
 The Android and iOS SDL2 recipes, offscreen patch and source notices
 remain historical. Reconcile those with renpy-build e81edff3e5260a3bd505178126d1cc48aa4655f4
 and check mobile symbol isolation and graphics lifecycle before release.

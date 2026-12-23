@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.25)
 project(shinki-emu-renpy LANGUAGES C CXX)
+if(MSVC)
+    # The SDK ships one release CPython DLL. Keep symbols and /Od in Debug
+    # but match its CRT and Python object layout in both extension targets.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+endif()
 if(CMAKE_SIZEOF_VOID_P EQUAL 0)
     message(FATAL_ERROR "Ren'Py adapter requires a 64-bit target")
 endif()

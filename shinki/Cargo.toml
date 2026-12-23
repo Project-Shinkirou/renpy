@@ -19,7 +19,7 @@ shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit
 
 [build-dependencies]
 anyhow = "1"
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922" }
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "255828e8ad56486d06a5a428d141aad2a0888ab3" }
 
 [workspace]
 

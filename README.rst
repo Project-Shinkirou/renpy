@@ -11,7 +11,7 @@ ShinkiEMU adapter
 edition 2024. The upstream baseline is release ``8.6.2.26112614``
 (``b31387f3cdc2f642d65e4ecedbea2f47587d90cc``). The matching SDK archive and
 native runtime hashes in ``shinki/sdk.json`` describe the integration target.
-CoreKit still selects 8.5.3 inputs. See ``shinki/UPSTREAM-8.6.2.md`` for the
+The build helper selects the SDK and SDL version together. See ``shinki/UPSTREAM-8.6.2.md`` for the
 Windows validation and pending mobile and packaging work. The fork owns ``shinki/Cargo.lock``.
 
 The ``ShinkiEMU native core`` workflow builds the Windows, Linux, macOS and
